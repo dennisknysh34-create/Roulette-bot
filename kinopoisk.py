@@ -13,7 +13,6 @@ from core import (
     trim,
 )
 
-# Сопоставление составных названий жанров TMDB -> Кинопоиск для гибридного роутинга РФ
 _TMDB_TO_KP_GENRE = {
     "боевик и приключения": "боевик",
     "нф и фэнтези": "фантастика",
@@ -52,19 +51,26 @@ def _kp_get(path, params=None, timeout=10):
 
 
 def get_kp_filters():
-    ck = "kp_filters"
+    ck = "kp_filters_v7"
     cached = CACHE.get(ck)
     if cached is not None:
         return cached
     d = _kp_get("/api/v2.2/films/filters")
     if not d:
-        return {"genres": [], "countries_map": {}}
+        return {"genres": [], "countries_map": {}, "cartoon_id": None}
 
-    skip = {"для взрослых", "церемония", "реальное тв", "ток-шоу", "новости", "игра", "концерт", ""}
+    skip = {
+        "для взрослых", "церемония", "реальное тв", "ток-шоу",
+        "новости", "игра", "концерт", "мультфильм", "аниме", "",
+    }
     genres = []
+    cartoon_id = None
     for g in d.get("genres", []):
         name = (g.get("genre") or "").strip()
-        if name and name.lower() not in skip:
+        low = name.lower()
+        if low == "мультфильм":
+            cartoon_id = str(g["id"])
+        if name and low not in skip:
             genres.append((str(g["id"]), name.capitalize()))
     genres.sort(key=lambda x: x[1])
 
@@ -82,7 +88,7 @@ def get_kp_filters():
         if cname in wanted:
             c_map[wanted[cname]] = c["id"]
 
-    res = {"genres": genres, "countries_map": c_map}
+    res = {"genres": genres, "countries_map": c_map, "cartoon_id": cartoon_id}
     CACHE.set(ck, res, ttl=24 * 3600)
     return res
 
@@ -114,6 +120,10 @@ def is_valid_kp_poster(url):
     return ("no-poster" not in low) and ("no_poster" not in low)
 
 
+def _kp_genres_lower(m):
+    return {(g.get("genre") or "").strip().lower() for g in (m.get("genres") or [])}
+
+
 def make_kp_item(m, cat):
     fid = m.get("kinopoiskId") or m.get("filmId")
     ru = (m.get("nameRu") or m.get("nameEn") or m.get("nameOriginal") or "Без названия").strip()
@@ -131,7 +141,7 @@ def make_kp_item(m, cat):
 
     short_parts = []
     if rating:
-        short_parts.append(f"⭐ {rating}")
+        short_parts.append(f"⭐ КП {rating}")
     if year:
         short_parts.append(str(year))
     g_list = [g.get("genre") for g in (m.get("genres") or [])[:2] if g.get("genre")]
@@ -175,6 +185,14 @@ def _query_kp_pages(cat, params, r_from, y_from, y_to, max_pages=2):
             name_ru = (m.get("nameRu") or "").strip()
             if len(name_ru) < 2:
                 continue
+
+            # Разделение категорий: в фильмах/сериалах нет мультиков и аниме, в мультиках нет аниме
+            gset = _kp_genres_lower(m)
+            if cat in ("movie", "series") and (gset & {"мультфильм", "аниме"}):
+                continue
+            if cat == "cartoon" and ("аниме" in gset):
+                continue
+
             rk = m.get("ratingKinopoisk")
             yr = m.get("year")
             poster = m.get("posterUrlPreview") or m.get("posterUrl")
@@ -200,13 +218,26 @@ def _query_kp_pages(cat, params, r_from, y_from, y_to, max_pages=2):
 def fetch_kp_pool(cat, flt, genre_override=None):
     if not KP_API_KEY:
         return []
-    f_type = "FILM" if cat == "movie" else flt.get("s_type", "TV_SERIES")
-    genre = genre_override if genre_override is not None else flt.get("kp_genre")
+
+    if cat == "movie":
+        f_type = "FILM"
+    elif cat == "series":
+        f_type = flt.get("s_type", "TV_SERIES")
+    else:
+        f_type = "FILM" if flt.get("c_type", "movie") == "movie" else "TV_SERIES"
+
+    if cat == "cartoon":
+        genre = get_kp_filters().get("cartoon_id")
+        if not genre:
+            return []
+    else:
+        genre = genre_override if genre_override is not None else flt.get("kp_genre")
+
     country_key = flt.get("kp_country", "any")
     era = flt.get("era", "any")
     sort_key = flt.get("kp_sort", "hits")
 
-    ck = f"kp_v6:{f_type}:{genre}:{country_key}:{era}:{sort_key}"
+    ck = f"kp_v7:{cat}:{f_type}:{genre}:{country_key}:{era}:{sort_key}"
     cached = CACHE.get(ck)
     if cached is not None:
         return cached
@@ -254,69 +285,109 @@ def fetch_kp_pool(cat, flt, genre_override=None):
     return items
 
 
-def hydrate_kp(item):
-    out = dict(item)
-    fid = out["kp_id"]
-    ck = f"detail:kp:{fid}"
+def fetch_kp_sources(fid):
+    ck = f"kp_src:{fid}"
     cached = CACHE.get(ck)
     if cached is not None:
-        out.update(cached)
-        return out
+        return cached
+    d = _kp_get(f"/api/v2.2/films/{fid}/external_sources", params={"page": 1}, timeout=6)
+    platforms = []
+    seen = set()
+    for it in (d or {}).get("items") or []:
+        name = (it.get("platform") or "").strip()
+        if name and name.lower() not in seen:
+            seen.add(name.lower())
+            platforms.append(name)
+        if len(platforms) >= 4:
+            break
+    if d is not None:
+        CACHE.set(ck, platforms, ttl=12 * 3600)
+    return platforms
 
-    d = _kp_get(f"/api/v2.2/films/{fid}", timeout=8)
-    if not d:
+
+def hydrate_kp(item, with_sources=True):
+    out = dict(item)
+    fid = out["kp_id"]
+    ck = f"detail:kp_v7:{out['cat']}:{fid}"
+    cached_detail = CACHE.get(ck)
+    cached_src = CACHE.get(f"kp_src:{fid}") if with_sources else []
+
+    if cached_detail is None and with_sources and cached_src is None:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f_det = pool.submit(_kp_get, f"/api/v2.2/films/{fid}", None, 8)
+            f_src = pool.submit(fetch_kp_sources, fid)
+            d = f_det.result()
+            sources = f_src.result()
+    else:
+        d = None if cached_detail is not None else _kp_get(f"/api/v2.2/films/{fid}", timeout=8)
+        sources = (cached_src if cached_src is not None else fetch_kp_sources(fid)) if with_sources else []
+
+    if cached_detail is not None:
+        detail = dict(cached_detail)
+    elif d:
+        ru = (d.get("nameRu") or out.get("ru_title") or out["title"]).strip()
+        orig = (d.get("nameOriginal") or "").strip()
+        if orig.lower() == ru.lower():
+            orig = ""
+        title = f"{ru} ({orig})" if orig else ru
+
+        if out["cat"] == "cartoon":
+            badge = "🎨 Мультсериал" if d.get("serial") else "🎨 Мультфильм"
+        else:
+            badge = "🎬 Фильм" if out["cat"] == "movie" else "📺 Сериал"
+
+        parts = [badge]
+        short_parts = []
+        if d.get("ratingKinopoisk"):
+            parts.append(f"⭐ КП {d['ratingKinopoisk']}")
+            short_parts.append(f"⭐ КП {d['ratingKinopoisk']}")
+        if d.get("ratingImdb"):
+            parts.append(f"IMDb {d['ratingImdb']}")
+        if d.get("year"):
+            parts.append(f"📅 {d['year']}")
+            short_parts.append(str(d["year"]))
+        if d.get("filmLength"):
+            parts.append(f"⏱ {d['filmLength']} мин")
+
+        g_list = [g["genre"] for g in (d.get("genres") or [])[:3] if g.get("genre")]
+        c_list = [c["country"] for c in (d.get("countries") or [])[:2] if c.get("country")]
+        if c_list:
+            short_parts.append(c_list[0])
+        if g_list:
+            short_parts.append(g_list[0])
+
+        extra_parts = []
+        if g_list:
+            extra_parts.append(f"🏷 {', '.join(g_list)}")
+        if c_list:
+            extra_parts.append(f"🌍 {', '.join(c_list)}")
+
+        poster = d.get("posterUrlPreview") or d.get("posterUrl")
+        detail = {
+            "title": title,
+            "ru_title": ru,
+            "orig_title": orig,
+            "short_meta": " • ".join(short_parts) or out.get("short_meta", "Кинопоиск"),
+            "meta": " • ".join(parts),
+            "extra_base": "\n".join(extra_parts),
+            "desc": trim(d.get("description") or d.get("shortDescription") or "Описание отсутствует.", 440),
+            "url": d.get("webUrl") or out["url"],
+            "trailer_q": f"{ru} {d.get('year') or ''} трейлер русский".strip(),
+            "_genres_low": [g.lower() for g in g_list],
+        }
+        if is_valid_kp_poster(poster):
+            detail["image"] = poster
+        CACHE.set(ck, detail)
+    else:
         out["meta"] = out.get("short_meta", "Кинопоиск")
         out["desc"] = "Описание временно недоступно — открой страницу на Кинопоиске."
         return out
 
-    ru = (d.get("nameRu") or out.get("ru_title") or out["title"]).strip()
-    orig = (d.get("nameOriginal") or "").strip()
-    if orig.lower() == ru.lower():
-        orig = ""
-    title = f"{ru} ({orig})" if orig else ru
+    extra_lines = [detail["extra_base"]] if detail.get("extra_base") else []
+    if sources:
+        extra_lines.append(f"▶️ Смотреть: {', '.join(sources)}")
+    detail["extra"] = "\n".join(extra_lines)
 
-    parts = ["🎬 Фильм" if out["cat"] == "movie" else "📺 Сериал"]
-    short_parts = []
-    if d.get("ratingKinopoisk"):
-        parts.append(f"⭐ КП {d['ratingKinopoisk']}")
-        short_parts.append(f"⭐ {d['ratingKinopoisk']}")
-    if d.get("ratingImdb"):
-        parts.append(f"IMDb {d['ratingImdb']}")
-    if d.get("year"):
-        parts.append(f"📅 {d['year']}")
-        short_parts.append(str(d["year"]))
-    if d.get("filmLength"):
-        parts.append(f"⏱ {d['filmLength']} мин")
-
-    g_list = [g["genre"] for g in (d.get("genres") or [])[:3] if g.get("genre")]
-    c_list = [c["country"] for c in (d.get("countries") or [])[:2] if c.get("country")]
-    if c_list:
-        short_parts.append(c_list[0])
-    if g_list:
-        short_parts.append(g_list[0])
-
-    extra_parts = []
-    if g_list:
-        extra_parts.append(f"🏷 {', '.join(g_list)}")
-    if c_list:
-        extra_parts.append(f"🌍 {', '.join(c_list)}")
-
-    poster = d.get("posterUrlPreview") or d.get("posterUrl")
-    detail = {
-        "title": title,
-        "ru_title": ru,
-        "orig_title": orig,
-        "short_meta": " • ".join(short_parts) or out.get("short_meta", "Кинопоиск"),
-        "meta": " • ".join(parts),
-        "extra": "\n".join(extra_parts),
-        "desc": trim(d.get("description") or d.get("shortDescription") or "Описание отсутствует.", 460),
-        "url": d.get("webUrl") or out["url"],
-        "trailer_q": f"{ru} {d.get('year') or ''} трейлер русский".strip(),
-    }
-    if is_valid_kp_poster(poster):
-        detail["image"] = poster
-
-    CACHE.set(ck, detail)
     out.update(detail)
     return out
 
@@ -329,23 +400,39 @@ def find_similar_kp(query, cat, banned, limit=5):
     if not films:
         return None, []
 
-    # Предпочитаем точное совпадение типа (сериал vs фильм)
-    wanted_types = {"FILM"} if cat == "movie" else {"TV_SERIES", "MINI_SERIES"}
-    src = next((f for f in films if f.get("type") in wanted_types), films[0])
+    if cat == "cartoon":
+        src = next((f for f in films if "мультфильм" in _kp_genres_lower(f)), films[0])
+    else:
+        wanted_types = {"FILM"} if cat == "movie" else {"TV_SERIES", "MINI_SERIES"}
+        src = next(
+            (f for f in films if f.get("type") in wanted_types and not (_kp_genres_lower(f) & {"мультфильм", "аниме"})),
+            films[0],
+        )
+
     fid = src.get("filmId")
     src_name = src.get("nameRu") or src.get("nameEn") or query
 
     sim_res = _kp_get(f"/api/v2.2/films/{fid}/similars")
     sims = (sim_res or {}).get("items", [])
-    cands = [
+    raw_cands = [
         make_kp_item(m, cat)
         for m in sims
         if f"kp:{m.get('filmId')}" not in banned and is_valid_kp_poster(m.get("posterUrlPreview") or m.get("posterUrl"))
-    ][:limit]
+    ][: limit + 2]
 
-    # Параллельно догружаем год, рейтинг и страну прямо в Топ-5 (и сразу кэшируем карточки)
-    if cands:
-        with ThreadPoolExecutor(max_workers=len(cands)) as pool:
-            cands = list(pool.map(hydrate_kp, cands))
+    if raw_cands:
+        with ThreadPoolExecutor(max_workers=min(5, len(raw_cands))) as pool:
+            hydrated = list(pool.map(lambda it: hydrate_kp(it, with_sources=False), raw_cands))
+        cands = []
+        for it in hydrated:
+            gset = set(it.get("_genres_low") or [])
+            if cat in ("movie", "series") and (gset & {"мультфильм", "аниме"}):
+                continue
+            if cat == "cartoon" and ("аниме" in gset):
+                continue
+            cands.append(it)
+            if len(cands) >= limit:
+                break
+        return src_name, cands
 
-    return src_name, cands
+    return src_name, []
