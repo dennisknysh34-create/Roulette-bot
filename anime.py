@@ -1,5 +1,4 @@
 from concurrent.futures import ThreadPoolExecutor
-import random
 import threading
 import time
 
@@ -14,6 +13,7 @@ from core import (
     get_session,
     is_mostly_russian,
     log_error,
+    translate_batch,
     translate_text,
     trim,
 )
@@ -78,6 +78,69 @@ ANIME_THEMES = [
 
 ANIME_TAG_MAP = dict(ANIME_GENRES + ANIME_THEMES)
 
+
+def _plain_label(lbl):
+    parts = lbl.split(" ", 1)
+    return parts[1].strip() if len(parts) == 2 else lbl.strip()
+
+
+_ANIME_GENRE_RU = {k[2:]: _plain_label(v) for k, v in ANIME_GENRES}
+_ANIME_THEME_RU = {k[2:]: _plain_label(v) for k, v in ANIME_THEMES}
+_ANIME_THEME_RU.update({
+    "Swordplay": "Мечи",
+    "Revenge": "Месть",
+    "Conspiracy": "Заговор",
+    "Mythology": "Мифология",
+    "Urban Fantasy": "Городское фэнтези",
+    "Dark Fantasy": "Тёмное фэнтези",
+    "Cultivation": "Культивация",
+    "Monsters": "Монстры",
+    "Youkai": "Ёкаи",
+    "Aliens": "Пришельцы",
+    "Dystopian": "Антиутопия",
+    "Politics": "Политика",
+    "War": "Война",
+    "Assassins": "Убийцы",
+    "Yakuza": "Якудза",
+    "Mafia": "Мафия",
+    "Battle Royale": "Королевская битва",
+    "Coming of Age": "Взросление",
+    "Philosophy": "Философия",
+    "Samurai": "Самураи",
+    "Ninja": "Ниндзя",
+    "Pirates": "Пираты",
+    "Steampunk": "Стимпанк",
+    "Robots": "Роботы",
+    "Dragons": "Драконы",
+    "Elves": "Эльфы",
+    "Time Skip": "Таймскип",
+    "Memory Manipulation": "Манипуляции памятью",
+    "Espionage": "Шпионаж",
+    "Economics": "Экономика",
+    "Family Life": "Семья",
+})
+
+_ANIME_NOISE_TAGS = {
+    "Male Protagonist",
+    "Female Protagonist",
+    "Primarily Male Cast",
+    "Primarily Female Cast",
+    "Primarily Teen Cast",
+    "Primarily Adult Cast",
+    "Primarily Child Cast",
+    "Ensemble Cast",
+    "Foreign",
+    "Full CGI",
+    "CGI",
+    "3D",
+    "4-koma",
+    "Flash",
+    "Full Color",
+    "Meta",
+    "Episodic",
+    "Achronological Order",
+}
+
 ANILIST_QUERY = """
 query (
   $page: Int,
@@ -112,6 +175,7 @@ query (
       format
       status
       genres
+      tags { name rank isMediaSpoiler }
       coverImage { large }
       description(asHtml: false)
       siteUrl
@@ -136,6 +200,7 @@ query ($search: String) {
           format
           status
           genres
+          tags { name rank isMediaSpoiler }
           coverImage { large }
           description(asHtml: false)
           siteUrl
@@ -146,7 +211,7 @@ query ($search: String) {
 }
 """
 
-# ---------- Circuit Breaker для Shikimori (защита от задержек при блоке IP) ----------
+# ---------- Circuit Breaker для Shikimori ----------
 
 _SHIKI_LOCK = threading.Lock()
 _SHIKI_FAILS = 0
@@ -185,7 +250,7 @@ def shiki_breaker_status():
 def fetch_shiki_brief(mal_id):
     if not mal_id:
         return None
-    ck = f"shiki_brief:{mal_id}"
+    ck = f"shiki_brief_v8:{mal_id}"
     cached = CACHE.get(ck)
     if cached is not None:
         return cached
@@ -201,11 +266,17 @@ def fetch_shiki_brief(mal_id):
             _shiki_ok()
             sd = r.json()
             url_path = sd.get("url") or ""
+            shiki_genres = [
+                (g.get("russian") or g.get("name") or "").strip()
+                for g in (sd.get("genres") or [])
+                if (g.get("russian") or g.get("name"))
+            ]
             brief = {
                 "ru": (sd.get("russian") or "").strip(),
                 "orig": (sd.get("name") or "").strip(),
                 "desc": clean_bbcode(sd.get("description") or ""),
                 "url": (SHIKI_BASE + url_path) if url_path.startswith("/") else url_path,
+                "genres": shiki_genres,
             }
             CACHE.set(ck, brief, ttl=12 * 3600)
             return brief
@@ -218,6 +289,42 @@ def fetch_shiki_brief(mal_id):
 
 def anime_tag_name(code):
     return ANIME_TAG_MAP.get(code, code)
+
+
+def _clean_anilist_tags(raw_tags):
+    ordered = sorted(raw_tags or [], key=lambda t: t.get("rank") or 0, reverse=True)
+    res = []
+    for t in ordered:
+        if t.get("isMediaSpoiler"):
+            continue
+        if (t.get("rank") or 0) < 60:
+            continue
+        name = (t.get("name") or "").strip()
+        if not name or name in _ANIME_NOISE_TAGS:
+            continue
+        if name not in res:
+            res.append(name)
+        if len(res) >= 8:
+            break
+    return res
+
+
+def _build_short_tags(genres_en, tags_en):
+    out = []
+    seen = set()
+    for g in (genres_en or [])[:3]:
+        lbl = _ANIME_GENRE_RU.get(g, g)
+        if lbl.lower() not in seen:
+            seen.add(lbl.lower())
+            out.append(lbl)
+    for t in tags_en or []:
+        lbl = _ANIME_THEME_RU.get(t)
+        if lbl and lbl.lower() not in seen:
+            seen.add(lbl.lower())
+            out.append(lbl)
+        if len(out) >= 4:
+            break
+    return ", ".join(out[:4])
 
 
 def make_anilist_item(a):
@@ -254,6 +361,9 @@ def make_anilist_item(a):
     meta_parts.append(f"🎞 {fmt_lbl}")
     meta_parts.append(st_lbl)
 
+    genres_en = a.get("genres") or []
+    tags_en = _clean_anilist_tags(a.get("tags"))
+
     return {
         "id": f"anime:{a['id']}",
         "cat": "anime",
@@ -263,8 +373,10 @@ def make_anilist_item(a):
         "orig_title": orig or base,
         "base_title": base,
         "short_meta": " • ".join(short_parts),
+        "short_tags": _build_short_tags(genres_en, tags_en),
         "meta": " • ".join(meta_parts),
-        "genres_en": a.get("genres") or [],
+        "genres_en": genres_en,
+        "tags_en": tags_en,
         "raw_desc": a.get("description") or "",
         "image": (a.get("coverImage") or {}).get("large"),
         "url": a.get("siteUrl") or f"https://anilist.co/anime/{a['id']}",
@@ -275,18 +387,21 @@ def make_anilist_item(a):
 
 def _apply_shiki_title(item, brief):
     out = dict(item)
-    if brief and brief.get("ru"):
-        ru = brief["ru"]
-        orig = brief.get("orig") or out.get("base_title") or ""
-        if orig.lower() == ru.lower():
-            orig = ""
-        out["title"] = f"{ru} ({orig})" if orig else ru
-        out["ru_title"] = ru
-        out["orig_title"] = orig
-        out["trailer_q"] = f"{ru} аниме трейлер"
-        if brief.get("url"):
-            out["url"] = brief["url"]
-            out["url_label"] = "⛩ Открыть на Shikimori"
+    if brief:
+        if brief.get("ru"):
+            ru = brief["ru"]
+            orig = brief.get("orig") or out.get("base_title") or ""
+            if orig.lower() == ru.lower():
+                orig = ""
+            out["title"] = f"{ru} ({orig})" if orig else ru
+            out["ru_title"] = ru
+            out["orig_title"] = orig
+            out["trailer_q"] = f"{ru} аниме трейлер"
+            if brief.get("url"):
+                out["url"] = brief["url"]
+                out["url_label"] = "⛩ Открыть на Shikimori"
+        if brief.get("genres") and not out.get("short_tags"):
+            out["short_tags"] = ", ".join(brief["genres"][:4])
     return out
 
 
@@ -337,7 +452,7 @@ def fetch_anime_pool(flt):
     era = flt.get("era", "any")
     a_sort = flt.get("a_sort", "pop")
 
-    ck = f"anilist_v5:{','.join(sel)}:{a_kind}:{a_status}:{era}:{a_sort}"
+    ck = f"anilist_v8:{','.join(sel)}:{a_kind}:{a_status}:{era}:{a_sort}"
     cached = CACHE.get(ck)
     if cached is not None:
         return cached
@@ -352,10 +467,8 @@ def fetch_anime_pool(flt):
         sort_val, min_score = ["SCORE_DESC"], 79
     elif a_sort == "new":
         sort_val, min_score = ["POPULARITY_DESC"], 69
-        # Устраняем конфликт «старая эпоха + свежее»
-        y_from, y_to = max(y_from, cy - 3), cy
-        if y_from > y_to:
-            y_from, y_to = cy - 3, cy
+        if era == "any":
+            y_from, y_to = cy - 1, cy
     else:
         sort_val, min_score = ["POPULARITY_DESC"], 74
 
@@ -401,9 +514,45 @@ def fetch_anime_pool(flt):
     return items
 
 
+def _resolve_anime_themes_ru(tags_en, shiki_genres, genres_ru):
+    seen = {g.lower() for g in genres_ru}
+    themes = []
+    to_translate = []
+
+    for t in tags_en or []:
+        ru = _ANIME_THEME_RU.get(t)
+        if ru:
+            if ru.lower() not in seen:
+                seen.add(ru.lower())
+                themes.append(ru)
+        elif len(to_translate) < 3:
+            to_translate.append(t)
+        if len(themes) >= 6:
+            break
+
+    # Докидываем темы из Shikimori (если они не дублируют жанры)
+    for sg in shiki_genres or []:
+        if sg.lower() not in seen:
+            seen.add(sg.lower())
+            themes.append(sg)
+        if len(themes) >= 6:
+            break
+
+    need = max(0, 6 - len(themes))
+    if need > 0 and to_translate:
+        for w in translate_batch(to_translate[:need], "en", "ru"):
+            if w and w.lower() not in seen:
+                seen.add(w.lower())
+                themes.append(w)
+            if len(themes) >= 6:
+                break
+
+    return themes[:6]
+
+
 def hydrate_anime(item):
     out = dict(item)
-    ck = f"detail:{out['id']}"
+    ck = f"detail_v8:{out['id']}"
     cached = CACHE.get(ck)
     if cached is not None:
         out.update(cached)
@@ -418,7 +567,19 @@ def hydrate_anime(item):
     elif out.get("raw_desc"):
         desc = translate_text(out["raw_desc"], "en", "ru")
 
-    g_ru = [ANIME_TAG_MAP.get(f"g:{g}", g) for g in (out.get("genres_en") or [])[:4]]
+    genres_ru = [_ANIME_GENRE_RU.get(g, g) for g in (out.get("genres_en") or [])[:5]]
+    themes_ru = _resolve_anime_themes_ru(
+        out.get("tags_en"),
+        (brief or {}).get("genres"),
+        genres_ru,
+    )
+
+    extra_parts = []
+    if genres_ru:
+        extra_parts.append(f"🏷 Жанры: {', '.join(genres_ru)}")
+    if themes_ru:
+        extra_parts.append(f"🔖 Теги: {', '.join(themes_ru)}")
+
     detail = {
         "title": out["title"],
         "ru_title": out["ru_title"],
@@ -426,7 +587,7 @@ def hydrate_anime(item):
         "url": out["url"],
         "url_label": out["url_label"],
         "trailer_q": out["trailer_q"],
-        "extra": f"🏷 {', '.join(g_ru)}" if g_ru else "",
+        "extra": "\n".join(extra_parts),
         "desc": desc or "Описание отсутствует.",
     }
     if desc:
