@@ -1,0 +1,319 @@
+import random
+import time
+from urllib.parse import quote_plus
+
+from core import (
+    CACHE,
+    KP_API_KEY,
+    KP_BASE,
+    current_year,
+    era_bounds,
+    get_session,
+    kp_quota_inc,
+    log_error,
+    trim,
+)
+
+
+def _kp_headers():
+    return {"X-API-KEY": KP_API_KEY, "Content-Type": "application/json"}
+
+
+def _kp_get(path, params=None, timeout=10):
+    if not KP_API_KEY:
+        return None
+    sess = get_session()
+    url = f"{KP_BASE}{path}"
+    for attempt in range(2):
+        try:
+            kp_quota_inc()
+            r = sess.get(url, params=params, headers=_kp_headers(), timeout=timeout)
+            if r.status_code == 200:
+                return r.json()
+            if r.status_code == 429 and attempt == 0:
+                time.sleep(0.8)
+                continue
+            log_error("Kinopoisk", f"{path} -> HTTP {r.status_code}")
+            return None
+        except Exception as e:
+            if attempt == 0:
+                time.sleep(0.4)
+                continue
+            log_error("Kinopoisk", e)
+    return None
+
+
+def get_kp_filters():
+    ck = "kp_filters"
+    cached = CACHE.get(ck)
+    if cached is not None:
+        return cached
+    d = _kp_get("/api/v2.2/films/filters")
+    if not d:
+        return {"genres": [], "countries_map": {}}
+
+    skip = {"для взрослых", "церемония", "реальное тв", "ток-шоу", "новости", "игра", "концерт", ""}
+    genres = []
+    for g in d.get("genres", []):
+        name = (g.get("genre") or "").strip()
+        if name and name.lower() not in skip:
+            genres.append((str(g["id"]), name.capitalize()))
+    genres.sort(key=lambda x: x[1])
+
+    c_map = {}
+    wanted = {
+        "Россия": "ru",
+        "США": "us",
+        "Корея Южная": "kr",
+        "Великобритания": "gb",
+        "Япония": "jp",
+        "Франция": "fr",
+    }
+    for c in d.get("countries", []):
+        cname = (c.get("country") or "").strip()
+        if cname in wanted:
+            c_map[wanted[cname]] = c["id"]
+
+    res = {"genres": genres, "countries_map": c_map}
+    CACHE.set(ck, res, ttl=24 * 3600)
+    return res
+
+
+def kp_genre_name(gid):
+    if not gid:
+        return "Любой"
+    for k, v in get_kp_filters()["genres"]:
+        if k == str(gid):
+            return v
+    return "Выбран"
+
+
+def is_valid_kp_poster(url):
+    if not url:
+        return False
+    low = url.lower()
+    return ("no-poster" not in low) and ("no_poster" not in low)
+
+
+def make_kp_item(m, cat):
+    fid = m.get("kinopoiskId") or m.get("filmId")
+    ru = (m.get("nameRu") or m.get("nameEn") or m.get("nameOriginal") or "Без названия").strip()
+    orig = (m.get("nameOriginal") or m.get("nameEn") or "").strip()
+    if orig.lower() == ru.lower():
+        orig = ""
+    title = f"{ru} ({orig})" if orig else ru
+
+    rating = m.get("ratingKinopoisk") or m.get("rating")
+    if str(rating).lower() in ("none", "null", ""):
+        rating = None
+    year = m.get("year")
+    if str(year).lower() in ("none", "null", ""):
+        year = None
+
+    short_parts = []
+    if rating:
+        short_parts.append(f"⭐ {rating}")
+    if year:
+        short_parts.append(str(year))
+    g_list = [g.get("genre") for g in (m.get("genres") or [])[:2] if g.get("genre")]
+    if g_list:
+        short_parts.append(", ".join(g_list))
+
+    poster = m.get("posterUrlPreview") or m.get("posterUrl")
+    if not is_valid_kp_poster(poster):
+        poster = None
+
+    return {
+        "id": f"kp:{fid}",
+        "cat": cat,
+        "kp_id": fid,
+        "title": title,
+        "ru_title": ru,
+        "orig_title": orig,
+        "short_meta": " • ".join(short_parts) or "Кинопоиск",
+        "image": poster,
+        "url": f"https://www.kinopoisk.ru/film/{fid}/",
+        "url_label": "🎬 Открыть на Кинопоиске",
+        "trailer_q": f"{ru} {year or ''} трейлер русский",
+    }
+
+
+def _query_kp_pages(cat, params, r_from, y_from, y_to, max_pages=2):
+    cy = current_year()
+    items = []
+    seen_ids = set()
+    for page in range(1, max_pages + 1):
+        params["page"] = page
+        data = _kp_get("/api/v2.2/films", params=params)
+        if not data:
+            break
+        chunk = data.get("items", [])
+        for m in chunk:
+            fid = m.get("kinopoiskId")
+            if not fid or fid in seen_ids:
+                continue
+            name_ru = (m.get("nameRu") or "").strip()
+            if len(name_ru) < 2:
+                continue
+            rk = m.get("ratingKinopoisk")
+            yr = m.get("year")
+            poster = m.get("posterUrlPreview") or m.get("posterUrl")
+            if rk is None or yr is None or not is_valid_kp_poster(poster):
+                continue
+            try:
+                rk_f = float(rk)
+                yr_i = int(yr)
+            except (ValueError, TypeError):
+                continue
+            if rk_f < r_from or yr_i > cy or yr_i < y_from or yr_i > y_to:
+                continue
+
+            seen_ids.add(fid)
+            items.append(make_kp_item(m, cat))
+
+        total_pages = data.get("totalPages", 1) or 1
+        if page >= total_pages or len(items) >= 35:
+            break
+    return items
+
+
+def fetch_kp_pool(cat, flt):
+    if not KP_API_KEY:
+        return []
+    f_type = "FILM" if cat == "movie" else flt.get("s_type", "TV_SERIES")
+    genre = flt.get("genre")
+    country_key = flt.get("kp_country", "any")
+    era = flt.get("era", "any")
+    sort_key = flt.get("kp_sort", "hits")
+
+    ck = f"kp_v5:{f_type}:{genre}:{country_key}:{era}:{sort_key}"
+    cached = CACHE.get(ck)
+    if cached is not None:
+        return cached
+
+    cy = current_year()
+    y_from, y_to = era_bounds(era)
+    r_from, r_to = 7.5, 10.0
+
+    if sort_key == "top":
+        r_from = 8.0
+    elif sort_key == "new":
+        r_from = 6.8
+        # Гарантированно исключаем конфликт «старая эпоха + новинки»
+        y_from, y_to = max(y_from, cy - 3), cy
+        if y_from > y_to:
+            y_from, y_to = cy - 3, cy
+    elif sort_key == "gems":
+        r_from, r_to = 7.0, 7.6
+
+    params = {
+        "type": f_type,
+        "order": "NUM_VOTE",
+        "ratingFrom": r_from,
+        "ratingTo": r_to,
+        "yearFrom": y_from,
+        "yearTo": y_to,
+    }
+    if genre:
+        params["genres"] = int(genre)
+    if country_key != "any":
+        cid = get_kp_filters()["countries_map"].get(country_key)
+        if cid:
+            params["countries"] = cid
+
+    # Бережём квоту: максимум 2 страницы (до 40 тайтлов) + 1 запасная при нехватке
+    items = _query_kp_pages(cat, dict(params), r_from, y_from, y_to, max_pages=2)
+    if len(items) < 5 and r_from >= 7.8:
+        params["ratingFrom"] = 7.3
+        extra = _query_kp_pages(cat, dict(params), 7.3, y_from, y_to, max_pages=1)
+        seen_ids = {x["id"] for x in items}
+        for it in extra:
+            if it["id"] not in seen_ids:
+                items.append(it)
+                seen_ids.add(it["id"])
+
+    if items:
+        CACHE.set(ck, items)
+    return items
+
+
+def hydrate_kp(item):
+    out = dict(item)
+    fid = out["kp_id"]
+    ck = f"detail:kp:{fid}"
+    cached = CACHE.get(ck)
+    if cached is not None:
+        out.update(cached)
+        return out
+
+    d = _kp_get(f"/api/v2.2/films/{fid}", timeout=8)
+    if not d:
+        # Не кэшируем промах сети
+        out["meta"] = out.get("short_meta", "Кинопоиск")
+        out["desc"] = "Описание временно недоступно — открой страницу на Кинопоиске."
+        return out
+
+    ru = (d.get("nameRu") or out.get("ru_title") or out["title"]).strip()
+    orig = (d.get("nameOriginal") or "").strip()
+    if orig.lower() == ru.lower():
+        orig = ""
+    title = f"{ru} ({orig})" if orig else ru
+
+    parts = ["🎬 Фильм" if out["cat"] == "movie" else "📺 Сериал"]
+    if d.get("ratingKinopoisk"):
+        parts.append(f"⭐ КП {d['ratingKinopoisk']}")
+    if d.get("ratingImdb"):
+        parts.append(f"IMDb {d['ratingImdb']}")
+    if d.get("year"):
+        parts.append(f"📅 {d['year']}")
+    if d.get("filmLength"):
+        parts.append(f"⏱ {d['filmLength']} мин")
+
+    genres = ", ".join(g["genre"] for g in (d.get("genres") or [])[:3] if g.get("genre"))
+    countries = ", ".join(c["country"] for c in (d.get("countries") or [])[:2] if c.get("country"))
+    extra_parts = []
+    if genres:
+        extra_parts.append(f"🏷 {genres}")
+    if countries:
+        extra_parts.append(f"🌍 {countries}")
+
+    poster = d.get("posterUrlPreview") or d.get("posterUrl")
+    detail = {
+        "title": title,
+        "ru_title": ru,
+        "orig_title": orig,
+        "meta": " • ".join(parts),
+        "extra": "\n".join(extra_parts),
+        "desc": trim(d.get("description") or d.get("shortDescription") or "Описание отсутствует.", 460),
+        "url": d.get("webUrl") or out["url"],
+        "trailer_q": f"{ru} {d.get('year') or ''} трейлер русский",
+    }
+    if is_valid_kp_poster(poster):
+        detail["image"] = poster
+
+    CACHE.set(ck, detail)
+    out.update(detail)
+    return out
+
+
+def find_similar_kp(query, cat, banned, limit=5):
+    if not KP_API_KEY:
+        return None, []
+    res = _kp_get("/api/v2.1/films/search-by-keyword", params={"keyword": query, "page": 1})
+    films = (res or {}).get("films", [])
+    if not films:
+        return None, []
+
+    src = films[0]
+    fid = src.get("filmId")
+    src_name = src.get("nameRu") or src.get("nameEn") or query
+
+    sim_res = _kp_get(f"/api/v2.2/films/{fid}/similars")
+    sims = (sim_res or {}).get("items", [])
+    cands = [
+        make_kp_item(m, cat)
+        for m in sims
+        if f"kp:{m.get('filmId')}" not in banned and is_valid_kp_poster(m.get("posterUrlPreview") or m.get("posterUrl"))
+    ]
+    random.shuffle(cands[:15])
+    return src_name, cands[:limit]
