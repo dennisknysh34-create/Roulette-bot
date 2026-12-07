@@ -1,3 +1,4 @@
+import datetime
 import html
 import json
 import os
@@ -30,9 +31,14 @@ HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36",
     "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
 }
-SHIKI_HEADERS = {"User-Agent": "EveningRouletteBot/3.0"}
+SHIKI_HEADERS = {"User-Agent": "EveningRouletteBot/4.0"}
 KP_BASE = "https://kinopoiskapiunofficial.tech"
 SHIKI_BASE = "https://shikimori.one"
+ANILIST_URL = "https://graphql.anilist.co"
+
+
+def current_year():
+    return datetime.datetime.now().year
 
 
 # ---------- Хранилище и кэш ----------
@@ -118,14 +124,16 @@ def is_mostly_russian(text):
     return (cyr / len(letters)) >= 0.35
 
 
-def translate_ru(text):
-    text = trim(text, 550)
-    if not text or is_mostly_russian(text):
+def translate_text(text, sl="en", tl="ru", limit=550):
+    text = trim(text, limit)
+    if not text:
+        return ""
+    if tl == "ru" and is_mostly_russian(text):
         return text
     try:
         r = requests.get(
             "https://translate.googleapis.com/translate_a/single",
-            params={"client": "gtx", "sl": "en", "tl": "ru", "dt": "t", "q": text},
+            params={"client": "gtx", "sl": sl, "tl": tl, "dt": "t", "q": text},
             timeout=5,
         )
         if r.status_code == 200:
@@ -138,6 +146,7 @@ def translate_ru(text):
 # ---------- Настройки фильтров ----------
 
 LABELS = {
+    "g_region": {"ru": "🇷🇺 РФ (₽)", "kz": "🌍 Все / КЗ (₸)"},
     "g_price": {"any": "Любая цена", "free": "🆓 Бесплатные", "paid": "💰 Платные"},
     "g_mode": {"any": "Любой режим", "solo": "👤 Одиночная", "coop": "👥 Кооп / Онлайн"},
     "g_sort": {"pop": "🔥 Актуальные", "new": "🆕 Новинки", "rev": "⭐ Лучшие отзывы"},
@@ -151,6 +160,7 @@ LABELS = {
 }
 
 CYCLES = {
+    "g_region": ["ru", "kz"],
     "g_price": ["any", "paid", "free"],
     "g_mode": ["any", "solo", "coop"],
     "g_sort": ["pop", "new", "rev"],
@@ -163,18 +173,21 @@ CYCLES = {
     "a_sort": ["pop", "top", "new"],
 }
 
-ERA_RANGES = {
-    "any": (1970, 2027),
-    "new": (2022, 2027),
-    "mid": (2015, 2021),
-    "old": (2000, 2014),
-    "classic": (1950, 1999),
-}
+
+def era_bounds(era):
+    cy = current_year()
+    return {
+        "any": (1970, cy),
+        "new": (2022, cy),
+        "mid": (2015, 2021),
+        "old": (2000, 2014),
+        "classic": (1950, 1999),
+    }.get(era, (1970, cy))
 
 
 def default_filters(cat):
     if cat == "game":
-        return {"tags": ["615955"], "g_price": "any", "g_mode": "any", "g_sort": "pop"}
+        return {"tags": ["615955"], "g_region": "ru", "g_price": "any", "g_mode": "any", "g_sort": "pop"}
     if cat == "movie":
         return {"genre": None, "kp_country": "any", "era": "any", "kp_sort": "hits"}
     if cat == "series":
@@ -183,7 +196,7 @@ def default_filters(cat):
 
 
 # =====================================================================
-# 1. ИГРЫ — Живой поиск Steam + цены РФ/КЗ + GameStatus / Denuvo
+# 1. ИГРЫ — Живой поиск Steam (РФ ₽ / КЗ ₸ + GameStatus / Denuvo)
 # =====================================================================
 
 CURATED_STEAM_TAGS = [
@@ -268,7 +281,7 @@ def parse_steam_search_html(raw_html):
                 review_pct = int(m_pct.group(1))
 
         price_str = ""
-        m_price = re.search(r'<div class="discount_final_price"[^>]*>(.*?)</div>', chunk, re.S)
+        m_price = re.search(r'<div class="discount_final_price[^"]*"[^>]*>(.*?)</div>', chunk, re.S)
         if m_price:
             price_str = clean_html(m_price.group(1))
 
@@ -295,9 +308,9 @@ def parse_steam_search_html(raw_html):
     return games
 
 
-def fetch_steam_search(tags, g_price, g_mode, g_sort):
+def fetch_steam_search(tags, g_region, g_price, g_mode, g_sort):
     tags_str = ",".join(sorted(tags)) if tags else ""
-    ck = f"steam_srch:{tags_str}:{g_price}:{g_mode}:{g_sort}"
+    ck = f"steam_srch:{g_region}:{tags_str}:{g_price}:{g_mode}:{g_sort}"
     cached = cache_get(ck)
     if cached is not None:
         return cached
@@ -306,8 +319,8 @@ def fetch_steam_search(tags, g_price, g_mode, g_sort):
         "query": "",
         "count": 50,
         "infinite": 1,
-        "category1": 998,  # Только игры (без DLC и саундтреков)
-        "cc": "kz",        # Показывает и игры, скрытые в РФ, чтобы потом честно показать статус
+        "category1": 998,
+        "cc": g_region,
         "l": "russian",
         "ignore_preferences": 1,
     }
@@ -335,8 +348,7 @@ def fetch_steam_search(tags, g_price, g_mode, g_sort):
             r = requests.get("https://store.steampowered.com/search/results/", params=params, headers=HEADERS, timeout=12)
             if r.status_code != 200:
                 break
-            data = r.json()
-            raw_html = data.get("results_html", "")
+            raw_html = r.json().get("results_html", "")
             parsed = parse_steam_search_html(raw_html)
             for g in parsed:
                 if g["appid"] not in seen_app:
@@ -348,15 +360,10 @@ def fetch_steam_search(tags, g_price, g_mode, g_sort):
             print(f"Steam search error: {e}", flush=True)
             break
 
-    # Для сортировки "Новинки" отсекаем мусор с провальными отзывами, если есть отзывы
-    if g_sort == "new":
-        good = [g for g in all_games if g["review_pct"] is None or g["review_pct"] >= 68]
-        if len(good) >= 10:
-            all_games = good
-    else:
-        good = [g for g in all_games if g["review_pct"] is None or g["review_pct"] >= 75]
-        if len(good) >= 10:
-            all_games = good
+    min_pct = 68 if g_sort == "new" else 75
+    good = [g for g in all_games if g["review_pct"] is None or g["review_pct"] >= min_pct]
+    if len(good) >= 10:
+        all_games = good
 
     if all_games:
         cache_set(ck, all_games)
@@ -370,7 +377,6 @@ def check_crack_status(title, is_free, drm_notice, categories):
     drm_l = (drm_notice or "").lower()
     has_denuvo = "denuvo" in drm_l
 
-    # Пробуем проверить в базе GameStatus.info (быстрый запрос 2.5 сек)
     slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
     if slug:
         ck = f"gs:{slug}"
@@ -406,7 +412,6 @@ def check_crack_status(title, is_free, drm_notice, categories):
         return "🔒 Есть Denuvo (статус уточняй на трекерах)"
 
     cat_ids = {c.get("id") for c in (categories or [])}
-    # Если только онлайн (нет id=2 Одиночная, но есть MMO/Онлайн)
     if 2 not in cat_ids and (cat_ids & {1, 20, 36, 49}):
         return "🌐 Онлайн-привязка (обычно без кряка)"
 
@@ -459,7 +464,6 @@ def hydrate_game(item):
     ru_p = ru_d.get("price_overview") if ru_ok else None
     kz_p = kz_d.get("price_overview") if kz_ok else None
 
-    # Форматируем цену и доступность в РФ и КЗ
     if is_free:
         ru_line = "🇷🇺 РФ: ✅ Доступна (Бесплатно)" if ru_ok else "🇷🇺 РФ: ❌ Недоступна"
         kz_line = "🇰🇿 КЗ: Бесплатно"
@@ -479,9 +483,8 @@ def hydrate_game(item):
             kz_line = ""
 
     crack_line = check_crack_status(title, is_free, d.get("drm_notice", ""), d.get("categories"))
-
     raw_desc = d.get("short_description", "")
-    desc = translate_ru(raw_desc) if raw_desc else "Описание отсутствует."
+    desc = translate_text(raw_desc, "en", "ru") if raw_desc else "Описание отсутствует."
 
     rel = (d.get("release_date") or {}).get("date", "")
     meta_parts = ["🎮 Steam"]
@@ -506,10 +509,10 @@ def hydrate_game(item):
 def find_similar_games(query, banned, limit=5):
     try:
         items_found = []
-        for lang in ("russian", "english"):
+        for cc in ("ru", "kz"):
             r = requests.get(
                 "https://store.steampowered.com/api/storesearch/",
-                params={"term": query, "l": lang, "cc": "kz"},
+                params={"term": query, "l": "russian", "cc": cc},
                 headers=HEADERS,
                 timeout=8,
             )
@@ -523,7 +526,6 @@ def find_similar_games(query, banned, limit=5):
         src_id = str(src["id"])
         src_name = src["name"]
 
-        # Тянем актуальные теги прямо со страницы игры в Steam (работает и для новинок 2026 года)
         r_page = requests.get(
             f"https://store.steampowered.com/app/{src_id}/",
             params={"l": "english"},
@@ -537,14 +539,14 @@ def find_similar_games(query, banned, limit=5):
         if m:
             raw_tags = json.loads(m.group(1))
             specific = [str(t["tagid"]) for t in raw_tags if str(t["tagid"]) not in generic_ids]
-            tag_ids = (specific[:2] if len(specific) >= 2 else [str(t["tagid"]) for t in raw_tags[:2]])
+            tag_ids = specific[:2] if len(specific) >= 2 else [str(t["tagid"]) for t in raw_tags[:2]]
 
         if not tag_ids:
             return src_name, []
 
-        pool = fetch_steam_search(tag_ids[:2], "any", "any", "pop")
+        pool = fetch_steam_search(tag_ids[:2], "ru", "any", "any", "pop")
         if len(pool) < 8:
-            pool = fetch_steam_search(tag_ids[:1], "any", "any", "pop")
+            pool = fetch_steam_search(tag_ids[:1], "ru", "any", "any", "pop")
 
         cands = [g for g in pool if g["appid"] != src_id and g["id"] not in banned]
         top_slice = cands[:25]
@@ -556,7 +558,7 @@ def find_similar_games(query, banned, limit=5):
 
 
 # =====================================================================
-# 2. ФИЛЬМЫ И СЕРИАЛЫ — Kinopoisk Unofficial API
+# 2. ФИЛЬМЫ И СЕРИАЛЫ — Kinopoisk Unofficial API (строго без заглушек)
 # =====================================================================
 
 def kp_headers():
@@ -609,10 +611,17 @@ def kp_genre_name(gid):
     return "Выбран"
 
 
+def is_valid_kp_poster(url):
+    if not url:
+        return False
+    low = url.lower()
+    return ("no-poster" not in low) and ("no_poster" not in low)
+
+
 def make_kp_item(m, cat):
     fid = m.get("kinopoiskId") or m.get("filmId")
-    ru = m.get("nameRu") or m.get("nameEn") or m.get("nameOriginal") or "Без названия"
-    orig = m.get("nameOriginal") or m.get("nameEn") or ""
+    ru = (m.get("nameRu") or m.get("nameEn") or m.get("nameOriginal") or "Без названия").strip()
+    orig = (m.get("nameOriginal") or m.get("nameEn") or "").strip()
     title = f"{ru} ({orig})" if (orig and orig.lower() != ru.lower()) else ru
 
     rating = m.get("ratingKinopoisk") or m.get("rating")
@@ -631,6 +640,10 @@ def make_kp_item(m, cat):
     if g_list:
         short_parts.append(", ".join(g_list))
 
+    poster = m.get("posterUrlPreview") or m.get("posterUrl")
+    if not is_valid_kp_poster(poster):
+        poster = None
+
     return {
         "id": f"kp:{fid}",
         "cat": cat,
@@ -638,12 +651,59 @@ def make_kp_item(m, cat):
         "title": title,
         "ru_title": ru,
         "short_meta": " • ".join(short_parts) or "Кинопоиск",
-        "image": m.get("posterUrlPreview") or m.get("posterUrl"),
+        "image": poster,
         "url": f"https://www.kinopoisk.ru/film/{fid}/",
         "url_label": "🎬 Открыть на Кинопоиске",
         "trailer_q": f"{ru} {year or ''} трейлер русский",
         "hydrated": False,
     }
+
+
+def _query_kp_pages(cat, params, r_from, y_from, y_to, max_pages=4):
+    cy = current_year()
+    items = []
+    seen_ids = set()
+    for page in range(1, max_pages + 1):
+        params["page"] = page
+        try:
+            r = requests.get(f"{KP_BASE}/api/v2.2/films", params=params, headers=kp_headers(), timeout=10)
+            if r.status_code != 200:
+                print(f"KP films error {r.status_code}: {r.text[:150]}", flush=True)
+                break
+            data = r.json()
+            chunk = data.get("items", [])
+            for m in chunk:
+                fid = m.get("kinopoiskId")
+                if not fid or fid in seen_ids:
+                    continue
+                name_ru = (m.get("nameRu") or "").strip()
+                if len(name_ru) < 2:
+                    continue
+
+                # Строго отсекаем невышедшие релизы и пустые заглушки без оценки/постера
+                rk = m.get("ratingKinopoisk")
+                yr = m.get("year")
+                poster = m.get("posterUrlPreview") or m.get("posterUrl")
+                if rk is None or yr is None or not is_valid_kp_poster(poster):
+                    continue
+                try:
+                    rk_f = float(rk)
+                    yr_i = int(yr)
+                except (ValueError, TypeError):
+                    continue
+                if rk_f < r_from or yr_i > cy or yr_i < y_from or yr_i > y_to:
+                    continue
+
+                seen_ids.add(fid)
+                items.append(make_kp_item(m, cat))
+
+            total_pages = data.get("totalPages", 1) or 1
+            if page >= total_pages or len(items) >= 45:
+                break
+        except Exception as e:
+            print(f"KP fetch error: {e}", flush=True)
+            break
+    return items
 
 
 def fetch_kp_pool(cat, flt):
@@ -655,27 +715,31 @@ def fetch_kp_pool(cat, flt):
     era = flt.get("era", "any")
     sort_key = flt.get("kp_sort", "hits")
 
-    ck = f"kp:{f_type}:{genre}:{country_key}:{era}:{sort_key}"
+    ck = f"kp_v4:{f_type}:{genre}:{country_key}:{era}:{sort_key}"
     cached = cache_get(ck)
     if cached is not None:
         return cached
 
-    y_from, y_to = ERA_RANGES.get(era, (1970, 2027))
+    y_from, y_to = era_bounds(era)
+    cy = current_year()
     order = "NUM_VOTE"
     r_from = 7.5
+    r_to = 10
+
     if sort_key == "top":
-        order, r_from = "RATING", 8.0
+        # NUM_VOTE + высокий порог рейтинга гарантирует реальные вышедшие шедевры без заглушек
+        order, r_from = "NUM_VOTE", 8.0
     elif sort_key == "new":
-        order, r_from = "YEAR", 6.8
-        y_from = max(y_from, 2022)
+        order, r_from = "NUM_VOTE", 6.8
+        y_from = max(y_from, cy - 3)
     elif sort_key == "gems":
-        order, r_from = "RATING", 7.0
+        order, r_from, r_to = "NUM_VOTE", 7.0, 7.6
 
     params = {
         "type": f_type,
         "order": order,
         "ratingFrom": r_from,
-        "ratingTo": 10,
+        "ratingTo": r_to,
         "yearFrom": y_from,
         "yearTo": y_to,
     }
@@ -686,29 +750,17 @@ def fetch_kp_pool(cat, flt):
         if cid:
             params["countries"] = cid
 
-    items = []
-    seen_ids = set()
-    # Забираем до 3 страниц (до 60 тайтлов), чтобы хватало на кучу рероллов без повторов
-    for page in (1, 2, 3):
-        params["page"] = page
-        try:
-            r = requests.get(f"{KP_BASE}/api/v2.2/films", params=params, headers=kp_headers(), timeout=10)
-            if r.status_code != 200:
-                print(f"KP films error {r.status_code}: {r.text[:150]}", flush=True)
-                break
-            data = r.json()
-            chunk = data.get("items", [])
-            for m in chunk:
-                fid = m.get("kinopoiskId")
-                if fid and fid not in seen_ids and (m.get("nameRu") or m.get("nameOriginal")):
-                    seen_ids.add(fid)
-                    items.append(make_kp_item(m, cat))
-            total_pages = data.get("totalPages", 1) or 1
-            if page >= total_pages or len(chunk) < 15:
-                break
-        except Exception as e:
-            print(f"KP fetch error: {e}", flush=True)
-            break
+    items = _query_kp_pages(cat, dict(params), r_from, y_from, y_to, max_pages=4)
+
+    # Если при жёстком пороге (например 8.0+ для новинок одного жанра) мало вариантов — мягко снижаем до 7.4
+    if len(items) < 5 and r_from >= 7.8:
+        params["ratingFrom"] = 7.4
+        extra = _query_kp_pages(cat, dict(params), 7.4, y_from, y_to, max_pages=3)
+        seen_ids = {x["id"] for x in items}
+        for it in extra:
+            if it["id"] not in seen_ids:
+                items.append(it)
+                seen_ids.add(it["id"])
 
     if items:
         cache_set(ck, items)
@@ -745,10 +797,13 @@ def hydrate_kp(item):
             if countries:
                 extra_parts.append(f"🌍 {countries}")
 
+            poster = d.get("posterUrlPreview") or d.get("posterUrl")
+            if is_valid_kp_poster(poster):
+                item["image"] = poster
+
             item["meta"] = " • ".join(parts)
             item["extra"] = "\n".join(extra_parts)
             item["desc"] = trim(d.get("description") or d.get("shortDescription") or "Описание отсутствует.", 460)
-            item["image"] = d.get("posterUrlPreview") or d.get("posterUrl") or item.get("image")
             item["url"] = d.get("webUrl") or item["url"]
             item["hydrated"] = True
             return item
@@ -780,7 +835,11 @@ def find_similar_kp(query, cat, banned, limit=5):
 
         r2 = requests.get(f"{KP_BASE}/api/v2.2/films/{fid}/similars", headers=kp_headers(), timeout=10)
         sims = r2.json().get("items", [])
-        cands = [make_kp_item(m, cat) for m in sims if f"kp:{m.get('filmId')}" not in banned]
+        cands = [
+            make_kp_item(m, cat)
+            for m in sims
+            if f"kp:{m.get('filmId')}" not in banned and is_valid_kp_poster(m.get("posterUrlPreview") or m.get("posterUrl"))
+        ]
         random.shuffle(cands[:15])
         return src_name, cands[:limit]
     except Exception as e:
@@ -789,246 +848,370 @@ def find_similar_kp(query, cat, banned, limit=5):
 
 
 # =====================================================================
-# 3. АНИМЕ — Shikimori API (все жанры и темы динамически, без ключа)
+# 3. АНИМЕ — AniList GraphQL API + опциональная русификация с Shikimori
 # =====================================================================
 
-def get_shiki_genres():
-    ck = "shiki_genres_all"
-    cached = cache_get(ck)
-    if cached is not None:
-        return cached
-    try:
-        r = requests.get(f"{SHIKI_BASE}/api/genres", headers=SHIKI_HEADERS, timeout=10)
-        if r.status_code == 200:
-            raw = r.json()
-            genres = []
-            themes = []
-            seen_ids = set()
-            for g in raw:
-                if g.get("entry_type") and g.get("entry_type") != "Anime":
-                    continue
-                gid = str(g.get("id"))
-                rus = (g.get("russian") or g.get("name") or "").strip()
-                if not gid or not rus or gid in seen_ids:
-                    continue
-                if rus.lower() in ("хентай", "яой", "юри", "эротика"):
-                    continue
-                seen_ids.add(gid)
-                kind = g.get("kind", "genre")
-                if kind in ("theme", "demographic"):
-                    themes.append((gid, rus))
-                else:
-                    genres.append((gid, rus))
+ANIME_GENRES = [
+    ("g:Action", "⚡ Экшен"),
+    ("g:Fantasy", "🧙 Фэнтези"),
+    ("g:Sci-Fi", "🚀 Фантастика"),
+    ("g:Adventure", "🗺 Приключения"),
+    ("g:Comedy", "😂 Комедия"),
+    ("g:Drama", "🎭 Драма"),
+    ("g:Mystery", "🕵️ Детектив"),
+    ("g:Thriller", "🔪 Триллер"),
+    ("g:Psychological", "🧠 Психология"),
+    ("g:Romance", "❤️ Романтика"),
+    ("g:Supernatural", "👁 Сверхъестественное"),
+    ("g:Horror", "👻 Ужасы"),
+    ("g:Slice of Life", "☕ Повседневность"),
+    ("g:Ecchi", "🌶 Этти"),
+    ("g:Mecha", "🤖 Меха"),
+    ("g:Sports", "🏆 Спорт"),
+    ("g:Music", "🎵 Музыка"),
+    ("g:Mahou Shoujo", "✨ Махо-сёдзё"),
+]
 
-            genres.sort(key=lambda x: x[1])
-            themes.sort(key=lambda x: x[1])
-            if genres or themes:
-                res = {"genre": genres, "theme": themes}
-                cache_set(ck, res)
-                return res
-    except Exception as e:
-        print(f"Shikimori genres error: {e}", flush=True)
+ANIME_THEMES = [
+    ("t:Isekai", "🌀 Исэкай"),
+    ("t:Reincarnation", "♻️ Перерождение"),
+    ("t:Harem", "💘 Гарем"),
+    ("t:Reverse Harem", "💐 Обратный гарем"),
+    ("t:Seinen", "🩸 Сэйнэн"),
+    ("t:Shounen", "🔥 Сёнен"),
+    ("t:Shoujo", "🌸 Сёдзё"),
+    ("t:Josei", "🍷 Дзёсэй"),
+    ("t:Cyberpunk", "🌆 Киберпанк"),
+    ("t:Post-Apocalyptic", "☢️ Постапокалипсис"),
+    ("t:Time Manipulation", "⏳ Петли времени"),
+    ("t:Survival", "🏕 Выживание"),
+    ("t:Video Games", "🎮 Игры / LitRPG"),
+    ("t:Virtual World", "🕶 Виртуальный мир"),
+    ("t:Dungeon", "🏰 Подземелья"),
+    ("t:Magic", "🪄 Магия"),
+    ("t:Demons", "😈 Демоны"),
+    ("t:Vampire", "🧛 Вампиры"),
+    ("t:Martial Arts", "🥋 Боевые искусства"),
+    ("t:Super Power", "⚡ Суперсилы"),
+    ("t:Anti-Hero", "🖤 Антигерой"),
+    ("t:Detective", "🔍 Расследования"),
+    ("t:Crime", "🔫 Криминал"),
+    ("t:Gambling", "🎰 Азартные игры"),
+    ("t:School", "🏫 Школа"),
+    ("t:Work", "💼 Работа / Карьера"),
+    ("t:Military", "🎖 Военное"),
+    ("t:Historical", "📜 Историческое"),
+    ("t:Space", "🌌 Космос"),
+    ("t:Parody", "🤡 Пародия"),
+    ("t:Iyashikei", "🍵 Чилл / Иясикэй"),
+    ("t:Gore", "💀 Жесть / Gore"),
+    ("t:Tragedy", "💔 Трагедия"),
+    ("t:Food", "🍜 Кулинария"),
+]
 
-    fallback = {
-        "genre": [("1", "Экшен"), ("10", "Фэнтези"), ("24", "Фантастика"), ("4", "Комедия"), ("8", "Драма"), ("7", "Детектив"), ("22", "Романтика"), ("9", "Этти"), ("36", "Повседневность")],
-        "theme": [("62", "Исэкай"), ("35", "Гарем"), ("40", "Психологическое"), ("18", "Меха"), ("31", "Супер сила"), ("23", "Школа")],
+ANIME_TAG_MAP = dict(ANIME_GENRES + ANIME_THEMES)
+
+ANILIST_QUERY = """
+query (
+  $page: Int,
+  $genres: [String],
+  $tags: [String],
+  $minScore: Int,
+  $formats: [MediaFormat],
+  $statuses: [MediaStatus],
+  $startGreater: FuzzyDateInt,
+  $startLesser: FuzzyDateInt,
+  $sort: [MediaSort]
+) {
+  Page(page: $page, perPage: 40) {
+    media(
+      type: ANIME,
+      isAdult: false,
+      sort: $sort,
+      genre_in: $genres,
+      tag_in: $tags,
+      averageScore_greater: $minScore,
+      format_in: $formats,
+      status_in: $statuses,
+      startDate_greater: $startGreater,
+      startDate_lesser: $startLesser
+    ) {
+      id
+      idMal
+      title { romaji english }
+      averageScore
+      seasonYear
+      episodes
+      format
+      status
+      genres
+      coverImage { large }
+      description(asHtml: false)
+      siteUrl
     }
-    return fallback
+  }
+}
+"""
+
+ANILIST_SIMILAR_QUERY = """
+query ($search: String) {
+  Media(search: $search, type: ANIME) {
+    title { romaji english }
+    recommendations(sort: RATING_DESC, perPage: 15) {
+      nodes {
+        mediaRecommendation {
+          id
+          idMal
+          title { romaji english }
+          averageScore
+          seasonYear
+          episodes
+          format
+          status
+          genres
+          coverImage { large }
+          description(asHtml: false)
+          siteUrl
+        }
+      }
+    }
+  }
+}
+"""
 
 
-def shiki_tag_name(tid):
-    tid = str(tid)
-    g = get_shiki_genres()
-    for grp in ("genre", "theme"):
-        for k, v in g[grp]:
-            if k == tid:
-                return v
-    return f"#{tid}"
+def anime_tag_name(code):
+    return ANIME_TAG_MAP.get(code, code)
 
 
-def make_shiki_item(a):
-    aid = a["id"]
-    ru = a.get("russian") or a.get("name") or "Без названия"
-    orig = a.get("name") or ""
-    title = f"{ru} ({orig})" if (orig and orig.lower() != ru.lower()) else ru
+def make_anilist_item(a):
+    t_en = (a.get("title") or {}).get("english")
+    t_ro = (a.get("title") or {}).get("romaji")
+    title = t_en or t_ro or "Без названия"
+    display = title if (not t_ro or t_ro.lower() == title.lower()) else f"{title} ({t_ro})"
 
-    score = a.get("score")
-    year = (a.get("aired_on") or "")[:4]
-    eps = a.get("episodes") or a.get("episodes_aired")
-    kind = a.get("kind", "")
-    k_lbl = {"tv": "TV", "movie": "Фильм", "ova": "OVA", "ona": "ONA", "special": "Спешл"}.get(kind, kind.upper())
+    score = round(a["averageScore"] / 10, 1) if a.get("averageScore") else None
+    year = a.get("seasonYear")
+    eps = a.get("episodes")
+    fmt = a.get("format")
+    if fmt == "MOVIE":
+        fmt_lbl = "Полнометражка"
+    elif eps:
+        fmt_lbl = f"{eps} сер."
+    else:
+        fmt_lbl = "Онгоинг" if a.get("status") == "RELEASING" else (fmt or "TV")
 
-    img = (a.get("image") or {}).get("original") or (a.get("image") or {}).get("preview")
-    if img and img.startswith("/"):
-        img = SHIKI_BASE + img
-
+    st_lbl = "Онгоинг" if a.get("status") == "RELEASING" else "Вышло"
     short_parts = []
-    if score and str(score) != "0.0":
+    if score:
         short_parts.append(f"⭐ {score}")
     if year:
-        short_parts.append(year)
-    if kind == "movie":
-        short_parts.append("Полнометражка")
-    elif eps:
-        short_parts.append(f"{eps} сер.")
-    elif k_lbl:
-        short_parts.append(k_lbl)
+        short_parts.append(str(year))
+    short_parts.append(fmt_lbl)
 
-    url_path = a.get("url") or f"/animes/{aid}"
-    full_url = SHIKI_BASE + url_path if url_path.startswith("/") else url_path
+    meta_parts = ["⛩ Аниме"]
+    if score:
+        meta_parts.append(f"⭐ {score}")
+    if year:
+        meta_parts.append(f"📅 {year}")
+    meta_parts.append(f"🎞 {fmt_lbl}")
+    meta_parts.append(st_lbl)
 
     return {
-        "id": f"anime:{aid}",
+        "id": f"anime:{a['id']}",
         "cat": "anime",
-        "shiki_id": aid,
-        "title": title,
-        "ru_title": ru,
-        "short_meta": " • ".join(short_parts) or "Аниме",
-        "image": img,
-        "url": full_url,
-        "url_label": "⛩ Открыть на Shikimori",
-        "trailer_q": f"{ru} аниме трейлер",
+        "mal_id": a.get("idMal"),
+        "title": display,
+        "base_title": title,
+        "short_meta": " • ".join(short_parts),
+        "meta": " • ".join(meta_parts),
+        "genres_en": a.get("genres") or [],
+        "raw_desc": a.get("description") or "",
+        "image": (a.get("coverImage") or {}).get("large"),
+        "url": a.get("siteUrl") or f"https://anilist.co/anime/{a['id']}",
+        "url_label": "⛩ Открыть на AniList",
+        "trailer_q": f"{title} anime trailer",
         "hydrated": False,
     }
 
 
-def fetch_shiki_pool(flt):
-    tags = sorted(flt.get("tags") or [])
+def _query_anilist(vars_dict):
+    results = []
+    seen = set()
+    for p in (1, 2):
+        v = dict(vars_dict)
+        v["page"] = p
+        try:
+            r = requests.post(
+                ANILIST_URL,
+                json={"query": ANILIST_QUERY, "variables": v},
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+                timeout=10,
+            )
+            if r.status_code != 200:
+                print(f"AniList error {r.status_code}: {r.text[:200]}", flush=True)
+                break
+            chunk = (((r.json().get("data") or {}).get("Page") or {}).get("media")) or []
+            for a in chunk:
+                aid = a.get("id")
+                if aid and aid not in seen:
+                    seen.add(aid)
+                    results.append(make_anilist_item(a))
+            if len(chunk) < 35:
+                break
+        except Exception as e:
+            print(f"AniList request error: {e}", flush=True)
+            break
+    return results
+
+
+def fetch_anime_pool(flt):
+    sel = sorted(flt.get("tags") or [])
     a_kind = flt.get("a_kind", "any")
     a_status = flt.get("a_status", "any")
     era = flt.get("era", "any")
     a_sort = flt.get("a_sort", "pop")
 
-    ck = f"shiki:{','.join(tags)}:{a_kind}:{a_status}:{era}:{a_sort}"
+    ck = f"anilist_v4:{','.join(sel)}:{a_kind}:{a_status}:{era}:{a_sort}"
     cached = cache_get(ck)
     if cached is not None:
         return cached
 
-    params = {"limit": 50, "censored": "true"}
-    if tags:
-        params["genre"] = ",".join(tags)
-    if a_kind == "tv":
-        params["kind"] = "tv"
-    elif a_kind == "movie":
-        params["kind"] = "movie"
-    elif a_kind == "ova":
-        params["kind"] = "ova,ona"
+    genres = [t[2:] for t in sel if t.startswith("g:")]
+    tags = [t[2:] for t in sel if t.startswith("t:")]
 
-    if a_status != "any":
-        params["status"] = a_status
+    cy = current_year()
+    y_from, y_to = era_bounds(era)
+    start_greater = (y_from - 1) * 10000 + 1231 if era != "any" else None
+    start_lesser = y_to * 10000 + 1231
 
-    if era != "any":
-        y1, y2 = ERA_RANGES[era]
-        params["season"] = f"{y1}_{min(y2, 2026)}"
-
-    if a_sort == "pop":
-        params["order"] = "popularity"
-        params["score"] = 7.5
-    elif a_sort == "top":
-        params["order"] = "ranked"
-        params["score"] = 8.0
+    if a_sort == "top":
+        sort_val = ["SCORE_DESC"]
+        min_score = 79
+    elif a_sort == "new":
+        sort_val = ["POPULARITY_DESC"]
+        min_score = 69
+        fresh_floor = (cy - 3) * 10000 + 1231
+        start_greater = max(start_greater or 0, fresh_floor)
     else:
-        params["order"] = "aired_on"
-        params["score"] = 7.0
+        sort_val = ["POPULARITY_DESC"]
+        min_score = 74
 
-    items = []
-    seen_ids = set()
-    for page in (1, 2):
-        params["page"] = page
-        try:
-            r = requests.get(f"{SHIKI_BASE}/api/animes", params=params, headers=SHIKI_HEADERS, timeout=10)
-            if r.status_code != 200:
-                print(f"Shikimori error {r.status_code}", flush=True)
-                break
-            chunk = r.json()
-            for a in chunk:
-                aid = a.get("id")
-                if aid and aid not in seen_ids:
-                    seen_ids.add(aid)
-                    items.append(make_shiki_item(a))
-            if len(chunk) < 40:
-                break
-            time.sleep(0.35)
-        except Exception as e:
-            print(f"Shikimori fetch error: {e}", flush=True)
-            break
+    vars_dict = {
+        "sort": sort_val,
+        "minScore": min_score,
+        "startLesser": start_lesser,
+    }
+    if start_greater:
+        vars_dict["startGreater"] = start_greater
+    if genres:
+        vars_dict["genres"] = genres
+    if tags:
+        vars_dict["tags"] = tags
 
-    # Если при строгой комбинации мало результатов — мягко снижаем порог оценки
-    if len(items) < 5 and params.get("score", 0) > 6.5:
-        params["score"] = 6.5
-        params["page"] = 1
-        try:
-            r = requests.get(f"{SHIKI_BASE}/api/animes", params=params, headers=SHIKI_HEADERS, timeout=10)
-            if r.status_code == 200:
-                for a in r.json():
-                    aid = a.get("id")
-                    if aid and aid not in seen_ids:
-                        seen_ids.add(aid)
-                        items.append(make_shiki_item(a))
-        except Exception:
-            pass
+    if a_kind == "tv":
+        vars_dict["formats"] = ["TV"]
+    elif a_kind == "movie":
+        vars_dict["formats"] = ["MOVIE"]
+    elif a_kind == "ova":
+        vars_dict["formats"] = ["OVA", "ONA"]
+
+    if a_status == "released":
+        vars_dict["statuses"] = ["FINISHED"]
+    elif a_status == "ongoing":
+        vars_dict["statuses"] = ["RELEASING"]
+    else:
+        vars_dict["statuses"] = ["FINISHED", "RELEASING"]
+
+    items = _query_anilist(vars_dict)
+
+    # Если комбинация из 2-3 тегов редкая — мягко снижаем минимальную оценку
+    if len(items) < 5 and min_score > 60:
+        vars_dict["minScore"] = 60
+        extra = _query_anilist(vars_dict)
+        seen_ids = {x["id"] for x in items}
+        for it in extra:
+            if it["id"] not in seen_ids:
+                items.append(it)
+                seen_ids.add(it["id"])
 
     if items:
         cache_set(ck, items)
     return items
 
 
-def hydrate_shiki(item):
+def hydrate_anime(item):
     if item.get("hydrated"):
         return item
-    aid = item["shiki_id"]
-    try:
-        r = requests.get(f"{SHIKI_BASE}/api/animes/{aid}", headers=SHIKI_HEADERS, timeout=8)
-        if r.status_code == 200:
-            d = r.json()
-            parts = ["⛩ Аниме"]
-            if d.get("score") and str(d["score"]) != "0.0":
-                parts.append(f"⭐ {d['score']}")
-            year = (d.get("aired_on") or "")[:4]
-            if year:
-                parts.append(f"📅 {year}")
-            eps = d.get("episodes") or d.get("episodes_aired")
-            if d.get("kind") == "movie":
-                parts.append("🎬 Полнометражка")
-            elif eps:
-                parts.append(f"🎞 {eps} сер.")
-            st_map = {"released": "Вышло", "ongoing": "Онгоинг", "anons": "Анонс"}
-            if d.get("status") in st_map:
-                parts.append(st_map[d["status"]])
 
-            genres = ", ".join(g.get("russian") or g.get("name") for g in (d.get("genres") or [])[:5])
-            item["meta"] = " • ".join(parts)
-            item["extra"] = f"🏷 {genres}" if genres else ""
-            raw_desc = clean_bbcode(d.get("description") or "")
-            item["desc"] = trim(raw_desc, 460) if raw_desc else "Описание на Shikimori отсутствует."
-            item["hydrated"] = True
-            return item
-    except Exception as e:
-        print(f"Shikimori detail error ({aid}): {e}", flush=True)
+    # Пробуем быстро (1.5 сек) подтянуть официальное русское название и описание с Shikimori
+    mal_id = item.get("mal_id")
+    shiki_ok = False
+    if mal_id:
+        try:
+            r = requests.get(f"{SHIKI_BASE}/api/animes/{mal_id}", headers=SHIKI_HEADERS, timeout=1.8)
+            if r.status_code == 200:
+                sd = r.json()
+                ru = (sd.get("russian") or "").strip()
+                orig = (sd.get("name") or item["base_title"]).strip()
+                if ru:
+                    item["title"] = f"{ru} ({orig})" if orig.lower() != ru.lower() else ru
+                    item["trailer_q"] = f"{ru} аниме трейлер"
+                raw_ru = clean_bbcode(sd.get("description") or "")
+                if raw_ru:
+                    item["desc"] = trim(raw_ru, 460)
+                    shiki_ok = True
+                url_path = sd.get("url")
+                if url_path:
+                    item["url"] = SHIKI_BASE + url_path if url_path.startswith("/") else url_path
+                    item["url_label"] = "⛩ Открыть на Shikimori"
+        except Exception:
+            pass
 
-    item["meta"] = f"⛩ Аниме • {item['short_meta']}"
-    item["desc"] = "Описание временно недоступно — открой страницу на Shikimori."
+    if not shiki_ok:
+        item["desc"] = translate_text(item.get("raw_desc", ""), "en", "ru") or "Описание отсутствует."
+
+    g_ru = [ANIME_TAG_MAP.get(f"g:{g}", g) for g in (item.get("genres_en") or [])[:4]]
+    item["extra"] = f"🏷 {', '.join(g_ru)}" if g_ru else ""
     item["hydrated"] = True
     return item
 
 
-def find_similar_shiki(query, banned, limit=5):
-    try:
-        r = requests.get(f"{SHIKI_BASE}/api/animes", params={"search": query, "limit": 3}, headers=SHIKI_HEADERS, timeout=8)
-        res = r.json()
-        if not res:
-            return None, []
-        src = res[0]
-        aid = src["id"]
-        src_name = src.get("russian") or src.get("name") or query
+def find_similar_anime(query, banned, limit=5):
+    search_q = query
+    # Если ввели на русском — пробуем найти точное romaji через Shikimori или переводим на английский
+    if is_mostly_russian(query):
+        resolved = None
+        try:
+            rs = requests.get(f"{SHIKI_BASE}/api/animes", params={"search": query, "limit": 1}, headers=SHIKI_HEADERS, timeout=2.0)
+            if rs.status_code == 200 and rs.json():
+                resolved = rs.json()[0].get("name")
+        except Exception:
+            pass
+        search_q = resolved or translate_text(query, "ru", "en", 120)
 
-        r2 = requests.get(f"{SHIKI_BASE}/api/animes/{aid}/similar", headers=SHIKI_HEADERS, timeout=8)
-        sims = r2.json()
-        cands = [make_shiki_item(a) for a in sims if f"anime:{a.get('id')}" not in banned]
-        random.shuffle(cands[:15])
-        return src_name, cands[:limit]
+    try:
+        r = requests.post(
+            ANILIST_URL,
+            json={"query": ANILIST_SIMILAR_QUERY, "variables": {"search": search_q}},
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            timeout=10,
+        )
+        media = (r.json().get("data") or {}).get("Media")
+        if not media:
+            return None, []
+        src_name = (media.get("title") or {}).get("english") or (media.get("title") or {}).get("romaji") or query
+        nodes = ((media.get("recommendations") or {}).get("nodes")) or []
+        res = []
+        for n in nodes:
+            rec = n.get("mediaRecommendation")
+            if rec and f"anime:{rec['id']}" not in banned:
+                res.append(make_anilist_item(rec))
+            if len(res) >= limit:
+                break
+        return src_name, res
     except Exception as e:
-        print(f"Shikimori similar error: {e}", flush=True)
+        print(f"AniList similar error: {e}", flush=True)
         return None, []
 
 
@@ -1039,7 +1222,7 @@ def hydrate_item(item):
         return hydrate_game(item)
     if item["cat"] in ("movie", "series"):
         return hydrate_kp(item)
-    return hydrate_shiki(item)
+    return hydrate_anime(item)
 
 
 # ---------- Клавиатуры ----------
@@ -1066,15 +1249,20 @@ def render_constructor(cat, flt):
     if cat == "game":
         sel = flt.get("tags") or []
         t_lbl = ", ".join(steam_tag_name(t) for t in sel) if sel else "Любые"
+        reg = flt.get("g_region", "ru")
         text = (
             f"🎮 <b>Конструктор: Игры (живой Steam)</b>\n\n"
             f"• Теги: <b>{esc(t_lbl)}</b>\n"
+            f"• Регион: <b>{LABELS['g_region'][reg]}</b>\n"
             f"• Цена: <b>{LABELS['g_price'][flt['g_price']]}</b>\n"
             f"• Режим: <b>{LABELS['g_mode'][flt['g_mode']]}</b>\n"
             f"• Выборка: <b>{LABELS['g_sort'][flt['g_sort']]}</b>\n\n"
-            f"<i>Нажимай на кнопки, чтобы менять фильтры (можно выбрать до 3 тегов сразу):</i>"
+            f"<i>Нажимай на кнопки, чтобы менять фильтры (можно до 3 тегов сразу):</i>"
         )
-        kb.add(types.InlineKeyboardButton(f"🏷 Теги ({len(sel)}/3)", callback_data="tags:game:top:0"))
+        kb.add(
+            types.InlineKeyboardButton(f"🏷 Теги ({len(sel)}/3)", callback_data="tags:game:top:0"),
+            types.InlineKeyboardButton(LABELS["g_region"][reg], callback_data="cyc:g_region"),
+        )
         kb.add(
             types.InlineKeyboardButton(LABELS["g_price"][flt["g_price"]], callback_data="cyc:g_price"),
             types.InlineKeyboardButton(LABELS["g_mode"][flt["g_mode"]], callback_data="cyc:g_mode"),
@@ -1083,9 +1271,9 @@ def render_constructor(cat, flt):
 
     elif cat == "anime":
         sel = flt.get("tags") or []
-        t_lbl = ", ".join(shiki_tag_name(t) for t in sel) if sel else "Любые"
+        t_lbl = ", ".join(anime_tag_name(t) for t in sel) if sel else "Любые"
         text = (
-            f"⛩ <b>Конструктор: Аниме (Shikimori)</b>\n\n"
+            f"⛩ <b>Конструктор: Аниме</b>\n\n"
             f"• Жанры/Темы: <b>{esc(t_lbl)}</b>\n"
             f"• Формат: <b>{LABELS['a_kind'][flt['a_kind']]}</b>\n"
             f"• Статус: <b>{LABELS['a_status'][flt['a_status']]}</b>\n"
@@ -1152,10 +1340,9 @@ def render_tag_picker(cat, tab, page, flt):
             types.InlineKeyboardButton(("• 🌐 Все 400+ •" if tab == "all" else "🌐 Все 400+"), callback_data="tags:game:all:0"),
         )
     elif cat == "anime":
-        g_data = get_shiki_genres()
-        all_items = g_data["theme"] if tab == "theme" else g_data["genre"]
+        all_items = ANIME_THEMES if tab == "theme" else ANIME_GENRES
         selected = set(flt.get("tags") or [])
-        title = "🏷 <b>Темы аниме (Shikimori)</b>" if tab == "theme" else "📚 <b>Жанры аниме (Shikimori)</b>"
+        title = "🏷 <b>Темы аниме</b>" if tab == "theme" else "📚 <b>Жанры аниме</b>"
         kb.add(
             types.InlineKeyboardButton(("• 📚 Жанры •" if tab == "genre" else "📚 Жанры"), callback_data="tags:anime:genre:0"),
             types.InlineKeyboardButton(("• 🏷 Темы •" if tab == "theme" else "🏷 Темы"), callback_data="tags:anime:theme:0"),
@@ -1290,7 +1477,6 @@ def pick_unseen(uid, cat, pool, limit):
     if not fresh:
         return [], cycled
 
-    # В играх с сортировкой "Новинки" берём из первой половины, чтобы не улетать в старьё
     window = fresh[:35] if len(fresh) > 35 else fresh
     chosen = random.sample(window, min(limit, len(window)))
     for it in chosen:
@@ -1308,7 +1494,7 @@ def execute_pick(chat_id, uid, mode="one"):
     if cat in ("movie", "series") and not KP_API_KEY:
         bot.send_message(
             chat_id,
-            "⚠️ Для фильмов и сериалов добавь переменную <code>KP_API_KEY</code> с ключом Кинопоиска в настройках Bothost → «Переменные» и перезапусти бота.",
+            "⚠️ Добавь переменную <code>KP_API_KEY</code> с ключом Кинопоиска в настройках Bothost → «Переменные» и перезапусти бота.",
             reply_markup=kb_main(),
         )
         return
@@ -1317,11 +1503,17 @@ def execute_pick(chat_id, uid, mode="one"):
     pool = []
     try:
         if cat == "game":
-            pool = fetch_steam_search(flt.get("tags") or [], flt["g_price"], flt["g_mode"], flt["g_sort"])
+            pool = fetch_steam_search(
+                flt.get("tags") or [],
+                flt.get("g_region", "ru"),
+                flt["g_price"],
+                flt["g_mode"],
+                flt["g_sort"],
+            )
         elif cat in ("movie", "series"):
             pool = fetch_kp_pool(cat, flt)
         else:
-            pool = fetch_shiki_pool(flt)
+            pool = fetch_anime_pool(flt)
     except Exception as e:
         print(f"Execute pick error ({cat}): {e}", flush=True)
 
@@ -1359,7 +1551,7 @@ def cmd_start(msg):
     USER_STATE.setdefault(msg.from_user.id, {})["await_sim"] = None
     bot.send_message(
         msg.chat.id,
-        "🎲 <b>Вечерний подборщик v3</b>\n\nЖивой Steam (с ценами РФ/КЗ и проверкой защиты), Shikimori со всеми жанрами и темами, и Кинопоиск для фильмов и сериалов:",
+        "🎲 <b>Вечерний подборщик v4</b>\n\nВыбирай категорию и настраивай фильтры на одном экране:",
         reply_markup=kb_main(),
     )
 
@@ -1597,7 +1789,7 @@ def on_text(msg):
     if sim_cat == "game":
         src_name, items = find_similar_games(query, banned, 5)
     elif sim_cat == "anime":
-        src_name, items = find_similar_shiki(query, banned, 5)
+        src_name, items = find_similar_anime(query, banned, 5)
     else:
         src_name, items = find_similar_kp(query, sim_cat, banned, 5)
 
@@ -1612,7 +1804,7 @@ def on_text(msg):
             types.InlineKeyboardButton("🔁 Попробовать другое название", callback_data=f"sim_ask:{sim_cat}"),
             types.InlineKeyboardButton("🏠 В меню", callback_data="menu"),
         )
-        bot.send_message(msg.chat.id, f"😔 Не нашёл похожих вариантов для «{esc(query)}». Проверь название или попробуй на английском (для игр).", reply_markup=kb)
+        bot.send_message(msg.chat.id, f"😔 Не нашёл похожих вариантов для «{esc(query)}». Проверь название или попробуй на английском.", reply_markup=kb)
         return
 
     st["cat"] = None
@@ -1620,5 +1812,9 @@ def on_text(msg):
 
 
 if __name__ == "__main__":
-    print("Evening Picker Bot v3 started!", flush=True)
+    try:
+        bot.remove_webhook()
+    except Exception:
+        pass
+    print("Evening Picker Bot v4 started!", flush=True)
     bot.infinity_polling(timeout=20, long_polling_timeout=15)
