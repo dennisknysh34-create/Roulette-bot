@@ -51,7 +51,7 @@ def _kp_get(path, params=None, timeout=10):
 
 
 def get_kp_filters():
-    ck = "kp_filters_v7"
+    ck = "kp_filters_v8"
     cached = CACHE.get(ck)
     if cached is not None:
         return cached
@@ -78,9 +78,9 @@ def get_kp_filters():
     wanted = {
         "Россия": "ru",
         "США": "us",
+        "Турция": "tr",
         "Корея Южная": "kr",
         "Великобритания": "gb",
-        "Япония": "jp",
         "Франция": "fr",
     }
     for c in d.get("countries", []):
@@ -144,9 +144,7 @@ def make_kp_item(m, cat):
         short_parts.append(f"⭐ КП {rating}")
     if year:
         short_parts.append(str(year))
-    g_list = [g.get("genre") for g in (m.get("genres") or [])[:2] if g.get("genre")]
-    if g_list:
-        short_parts.append(", ".join(g_list))
+    g_list = [g.get("genre") for g in (m.get("genres") or [])[:3] if g.get("genre")]
 
     poster = m.get("posterUrlPreview") or m.get("posterUrl")
     if not is_valid_kp_poster(poster):
@@ -161,6 +159,7 @@ def make_kp_item(m, cat):
         "ru_title": ru,
         "orig_title": orig,
         "short_meta": " • ".join(short_parts) or "Кинопоиск",
+        "short_tags": ", ".join(g_list),
         "image": poster,
         "url": f"https://www.kinopoisk.ru/film/{fid}/",
         "url_label": "🎬 Открыть на Кинопоиске",
@@ -186,7 +185,6 @@ def _query_kp_pages(cat, params, r_from, y_from, y_to, max_pages=2):
             if len(name_ru) < 2:
                 continue
 
-            # Разделение категорий: в фильмах/сериалах нет мультиков и аниме, в мультиках нет аниме
             gset = _kp_genres_lower(m)
             if cat in ("movie", "series") and (gset & {"мультфильм", "аниме"}):
                 continue
@@ -237,7 +235,7 @@ def fetch_kp_pool(cat, flt, genre_override=None):
     era = flt.get("era", "any")
     sort_key = flt.get("kp_sort", "hits")
 
-    ck = f"kp_v7:{cat}:{f_type}:{genre}:{country_key}:{era}:{sort_key}"
+    ck = f"kp_v8:{cat}:{f_type}:{genre}:{country_key}:{era}:{sort_key}"
     cached = CACHE.get(ck)
     if cached is not None:
         return cached
@@ -308,7 +306,7 @@ def fetch_kp_sources(fid):
 def hydrate_kp(item, with_sources=True):
     out = dict(item)
     fid = out["kp_id"]
-    ck = f"detail:kp_v7:{out['cat']}:{fid}"
+    ck = f"detail:kp_v8:{out['cat']}:{fid}"
     cached_detail = CACHE.get(ck)
     cached_src = CACHE.get(f"kp_src:{fid}") if with_sources else []
 
@@ -349,16 +347,14 @@ def hydrate_kp(item, with_sources=True):
         if d.get("filmLength"):
             parts.append(f"⏱ {d['filmLength']} мин")
 
-        g_list = [g["genre"] for g in (d.get("genres") or [])[:3] if g.get("genre")]
+        g_list = [g["genre"] for g in (d.get("genres") or [])[:5] if g.get("genre")]
         c_list = [c["country"] for c in (d.get("countries") or [])[:2] if c.get("country")]
         if c_list:
             short_parts.append(c_list[0])
-        if g_list:
-            short_parts.append(g_list[0])
 
         extra_parts = []
         if g_list:
-            extra_parts.append(f"🏷 {', '.join(g_list)}")
+            extra_parts.append(f"🏷 Жанры: {', '.join(g_list)}")
         if c_list:
             extra_parts.append(f"🌍 {', '.join(c_list)}")
 
@@ -368,6 +364,7 @@ def hydrate_kp(item, with_sources=True):
             "ru_title": ru,
             "orig_title": orig,
             "short_meta": " • ".join(short_parts) or out.get("short_meta", "Кинопоиск"),
+            "short_tags": ", ".join(g_list[:3]) or out.get("short_tags", ""),
             "meta": " • ".join(parts),
             "extra_base": "\n".join(extra_parts),
             "desc": trim(d.get("description") or d.get("shortDescription") or "Описание отсутствует.", 440),
