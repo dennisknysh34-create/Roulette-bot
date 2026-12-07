@@ -127,6 +127,7 @@ def is_unreleased_date(date_str):
 
 def parse_steam_search_html(raw_html):
     games = []
+    tag_map = dict(get_steam_all_tags())
     chunks = raw_html.split('<a href="https://store.steampowered.com/app/')
     for chunk in chunks[1:]:
         m_id = re.match(r"(\d+)/", chunk)
@@ -161,9 +162,19 @@ def parse_steam_search_html(raw_html):
         if m_disc:
             discount_str = clean_html(m_disc.group(1))
 
-        # Без цены и без отзывов — почти гарантированно невышедший анонс
         if not price_str and review_pct is None:
             continue
+
+        # Подтягиваем первые 4 русских тега прямо из data-ds-tagids витрины Steam
+        tag_names = []
+        m_tags = re.search(r'data-ds-tagids="\[([\d,\s]+)\]"', chunk[:1400])
+        if m_tags:
+            for raw_tid in m_tags.group(1).split(","):
+                tname = tag_map.get(raw_tid.strip())
+                if tname and tname not in tag_names:
+                    tag_names.append(tname)
+                if len(tag_names) >= 4:
+                    break
 
         price_num = parse_price_num(price_str)
         is_free = price_num == 0.0
@@ -189,6 +200,7 @@ def parse_steam_search_html(raw_html):
             "is_free": is_free,
             "has_discount": bool(discount_str),
             "short_meta": " • ".join(short_parts) or "Steam",
+            "short_tags": ", ".join(tag_names),
             "url": f"https://store.steampowered.com/app/{appid}/",
             "url_label": "🎮 Открыть в Steam",
             "trailer_q": f"{title} gameplay trailer",
@@ -198,7 +210,7 @@ def parse_steam_search_html(raw_html):
 
 def fetch_steam_search(tags, g_region, g_price, g_mode, g_sort):
     tags_str = ",".join(sorted(tags)) if tags else ""
-    ck = f"steam_v5:{g_region}:{tags_str}:{g_price}:{g_mode}:{g_sort}"
+    ck = f"steam_v8:{g_region}:{tags_str}:{g_price}:{g_mode}:{g_sort}"
     cached = CACHE.get(ck)
     if cached is not None:
         return cached
@@ -260,7 +272,6 @@ def fetch_steam_search(tags, g_region, g_price, g_mode, g_sort):
             log_error("SteamSearch", e)
             break
 
-    # Строгая фильтрация по цене/скидке на стороне Python
     filtered = []
     cap_500 = 500.0 if g_region == "ru" else 3000.0
     cap_1500 = 1500.0 if g_region == "ru" else 9000.0
@@ -309,6 +320,41 @@ def _fetch_appdetails(appid, cc):
     return False, {}
 
 
+def _fetch_game_tags(appid):
+    """Забирает до 7 пользовательских тегов прямо со страницы игры в Steam на русском."""
+    try:
+        r = get_session().get(
+            f"https://store.steampowered.com/app/{appid}/",
+            params={"l": "russian"},
+            headers=HEADERS,
+            cookies={"birthtime": "568022401", "mature_content": "1", "wants_mature_content": "1"},
+            timeout=5.5,
+        )
+        if r.status_code != 200:
+            return []
+        tags = []
+        m = re.search(r"InitAppTagModal\(\s*\d+,\s*(\[\{.*?\}\])", r.text)
+        if m:
+            raw = json.loads(m.group(1))
+            for t in raw:
+                name = clean_html(t.get("name", ""))
+                if name and name not in tags:
+                    tags.append(name)
+                if len(tags) >= 7:
+                    break
+        if not tags:
+            for raw_tag in re.findall(r'<a[^>]+class="app_tag"[^>]*>(.*?)</a>', r.text, re.S):
+                name = clean_html(raw_tag)
+                if name and name != "+" and name not in tags:
+                    tags.append(name)
+                if len(tags) >= 7:
+                    break
+        return tags
+    except Exception as e:
+        log_error("SteamPageTags", e)
+        return []
+
+
 def _fetch_gamestatus_raw(title):
     slug = re.sub(r"[^a-z0-9]+", "-", (title or "").lower()).strip("-")
     if not slug:
@@ -343,7 +389,6 @@ def _fetch_gamestatus_raw(title):
                     gs_res = f"🔒 Не взломана ({prots or 'Denuvo'}) [GameStatus]"
         CACHE.set(ck, gs_res, ttl=12 * 3600)
     except Exception:
-        # При таймауте не кэшируем пустой промах
         pass
     return gs_res
 
@@ -364,25 +409,25 @@ def _resolve_crack_status(gs_res, is_free, drm_notice, categories):
 def hydrate_game(item):
     out = dict(item)
     appid = str(out["appid"])
-    ck = f"detail:game:{appid}"
+    ck = f"detail:game_v8:{appid}"
     cached = CACHE.get(ck)
     if cached is not None:
         out.update(cached)
         return out
 
-    # Запускаем запросы РФ, КЗ и GameStatus параллельно
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=4) as pool:
         f_ru = pool.submit(_fetch_appdetails, appid, "ru")
         f_kz = pool.submit(_fetch_appdetails, appid, "kz")
+        f_tags = pool.submit(_fetch_game_tags, appid)
         f_gs = pool.submit(_fetch_gamestatus_raw, out["title"]) if not out.get("is_free") else None
 
         ru_ok, ru_d = f_ru.result()
         kz_ok, kz_d = f_kz.result()
+        page_tags = f_tags.result()
         gs_res = f_gs.result() if f_gs else ""
 
     d = ru_d if ru_ok else kz_d
     if not d:
-        # Сбой сети: возвращаем запасную карточку, но НЕ кладём её в кэш
         out["meta"] = f"🎮 Steam • {out.get('short_meta', '')}"
         out["desc"] = "Не удалось загрузить описание прямо сейчас — попробуй открыть страницу в Steam."
         return out
@@ -410,6 +455,11 @@ def hydrate_game(item):
         else:
             kz_line = ""
 
+    if not page_tags:
+        page_tags = [g.get("description", "").strip() for g in (d.get("genres") or []) if g.get("description")][:6]
+    if not page_tags and out.get("short_tags"):
+        page_tags = [t.strip() for t in out["short_tags"].split(",") if t.strip()]
+
     crack_line = _resolve_crack_status(gs_res, is_free, d.get("drm_notice", ""), d.get("categories"))
     raw_desc = d.get("short_description", "")
     desc = translate_text(raw_desc, "en", "ru") if raw_desc else "Описание отсутствует."
@@ -424,7 +474,10 @@ def hydrate_game(item):
     elif rel:
         meta_parts.append(f"📅 {rel}")
 
-    extra_lines = [ru_line]
+    extra_lines = []
+    if page_tags:
+        extra_lines.append(f"🏷 Теги: {', '.join(page_tags[:7])}")
+    extra_lines.append(ru_line)
     if kz_line:
         extra_lines.append(kz_line)
     extra_lines.append(f"🏴‍☠️ {crack_line}")
