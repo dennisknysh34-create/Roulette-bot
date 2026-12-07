@@ -363,6 +363,27 @@ def translate_text(text, sl="en", tl="ru", limit=550):
     return text
 
 
+def translate_batch(words, sl="en", tl="ru"):
+    clean_words = [w.strip() for w in (words or []) if w and w.strip()]
+    if not clean_words:
+        return []
+    joined = "\n".join(clean_words)
+    try:
+        r = get_session().get(
+            "https://translate.googleapis.com/translate_a/single",
+            params={"client": "gtx", "sl": sl, "tl": tl, "dt": "t", "q": joined},
+            timeout=3.0,
+        )
+        if r.status_code == 200:
+            translated = "".join(p[0] for p in r.json()[0] if p and p[0])
+            parts = [p.strip() for p in translated.split("\n") if p.strip()]
+            if len(parts) == len(clean_words):
+                return parts
+    except Exception as e:
+        log_error("TranslateBatch", e)
+    return clean_words
+
+
 # ---------- Общие фильтры, сетка годов и сохранение настроек ----------
 
 def era_label(era):
@@ -413,9 +434,9 @@ LABELS = {
         "any": "🌍 Любая страна",
         "ru": "🇷🇺 Россия",
         "us": "🇺🇸 США",
+        "tr": "🇹🇷 Турция",
         "kr": "🇰🇷 Юж. Корея",
         "gb": "🇬🇧 Британия",
-        "jp": "🇯🇵 Япония",
         "fr": "🇫🇷 Франция",
     },
     "m_rel": {"digital": "💿 В цифре (HD)", "any": "🌐 Любой релиз"},
@@ -434,7 +455,7 @@ CYCLES = {
     "g_sort": ["pop", "new", "rev"],
     "era": ["any", "fresh", "y20s", "y10s", "y00s", "classic"],
     "kp_sort": ["hits", "trend", "top", "new", "gems"],
-    "kp_country": ["any", "ru", "us", "kr", "gb", "jp", "fr"],
+    "kp_country": ["any", "ru", "us", "tr", "kr", "gb", "fr"],
     "m_rel": ["digital", "any"],
     "s_type": ["TV_SERIES", "MINI_SERIES"],
     "s_status": ["any", "ended", "ongoing"],
