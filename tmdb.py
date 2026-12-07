@@ -11,6 +11,7 @@ from core import (
     get_session,
     log_error,
     today_str,
+    translate_batch,
     translate_text,
     trim,
 )
@@ -46,12 +47,87 @@ TMDB_THEMES = [
 
 TMDB_THEME_MAP = {code: (label, query) for code, label, query in TMDB_THEMES}
 
+_TMDB_KW_RU = {
+    "heist": "ограбление",
+    "time loop": "петля времени",
+    "time travel": "путешествия во времени",
+    "cyberpunk": "киберпанк",
+    "dystopia": "антиутопия",
+    "post-apocalyptic": "постапокалипсис",
+    "post-apocalyptic future": "постапокалипсис",
+    "survival": "выживание",
+    "serial killer": "серийный убийца",
+    "murder": "убийство",
+    "murder mystery": "загадочное убийство",
+    "investigation": "расследование",
+    "detective": "детектив",
+    "police": "полиция",
+    "space": "космос",
+    "artificial intelligence": "искусственный интеллект",
+    "artificial intelligence (a.i.)": "искусственный интеллект",
+    "zombie": "зомби",
+    "revenge": "месть",
+    "spy": "шпионы",
+    "espionage": "шпионаж",
+    "mafia": "мафия",
+    "organized crime": "мафия",
+    "prison": "тюрьма",
+    "prison escape": "побег из тюрьмы",
+    "superhero": "супергерои",
+    "vampire": "вампиры",
+    "conspiracy": "заговор",
+    "psychological thriller": "психологический триллер",
+    "dark comedy": "чёрная комедия",
+    "black comedy": "чёрная комедия",
+    "magic": "магия",
+    "friendship": "дружба",
+    "family": "семья",
+    "love": "любовь",
+    "betrayal": "предательство",
+    "corrupt cop": "коррупция",
+    "alien": "пришельцы",
+    "monster": "монстры",
+    "ghost": "призраки",
+    "supernatural": "мистика",
+    "high school": "школа",
+    "lawyer": "юристы",
+    "hospital": "медицина",
+    "doctor": "медицина",
+    "martial arts": "боевые искусства",
+}
+
+_TMDB_NOISE_KW = {
+    "based on novel or book",
+    "based on comic",
+    "based on manga",
+    "based on video game",
+    "based on young adult novel",
+    "based on tv series",
+    "woman director",
+    "aftercreditsstinger",
+    "duringcreditsstinger",
+    "sequel",
+    "remake",
+    "reboot",
+    "spin off",
+    "anthology",
+    "miniseries",
+    "tv mini-series",
+    "anime",
+    "live action and animation",
+    "3d",
+    "imax",
+    "short film",
+    "independent film",
+    "musical",
+}
+
 COUNTRY_ISO = {
     "ru": "RU",
     "us": "US",
+    "tr": "TR",
     "kr": "KR",
     "gb": "GB",
-    "jp": "JP",
     "fr": "FR",
 }
 
@@ -127,7 +203,6 @@ def get_tmdb_genres(cat_or_media):
     d = _tmdb_get(f"/genre/{media}/list", {"language": "ru-RU"})
     if not d:
         return []
-    # Исключаем Анимацию (16), Новости, Реалити и Ток-шоу из ручного выбора жанров
     skip_ids = {ANIMATION_GENRE_ID, 10763, 10764, 10767}
     genres = []
     for g in d.get("genres", []):
@@ -196,15 +271,13 @@ def make_tmdb_item(m, cat, media):
     date_s = (m.get("release_date") if is_m else m.get("first_air_date")) or ""
     year = date_s[:4] if len(date_s) >= 4 else ""
     rating = round(float(m["vote_average"]), 1) if m.get("vote_average") else None
-    g_names = _genre_names_by_ids(media, m.get("genre_ids"))[:2]
+    g_names = _genre_names_by_ids(media, m.get("genre_ids"))[:3]
 
     short_parts = []
     if rating:
         short_parts.append(f"⭐ TMDB {rating}")
     if year:
         short_parts.append(year)
-    if g_names:
-        short_parts.append(", ".join(g_names))
 
     poster_p = m.get("poster_path")
     poster = f"{TMDB_IMG}{poster_p}" if poster_p else None
@@ -230,6 +303,7 @@ def make_tmdb_item(m, cat, media):
         "orig_title": orig,
         "year": year,
         "short_meta": " • ".join(short_parts) or "TMDB",
+        "short_tags": ", ".join(g_names),
         "image": poster,
         "url": kp_search_url,
         "url_label": "🔍 Найти на Кинопоиске",
@@ -243,7 +317,7 @@ def _fetch_trending(cat, flt):
     country_key = flt.get("kp_country", "any")
     country_iso = COUNTRY_ISO.get(country_key)
 
-    ck = f"tmdb_trend_v7:{media}"
+    ck = f"tmdb_trend_v8:{media}"
     raw_all = CACHE.get(ck)
     if raw_all is None:
         raw_all = []
@@ -265,14 +339,11 @@ def _fetch_trending(cat, flt):
         if raw_all:
             CACHE.set(ck, raw_all, ttl=3 * 3600)
 
-    # Строгое разделение категорий: в кино/сериалах нет анимации, в мультфильмах — только анимация без аниме
     cat_matched = []
     for m in raw_all:
         anim = _is_animation(m)
         if cat == "cartoon":
-            if not anim:
-                continue
-            if country_key != "jp" and _is_japanese_anime(m):
+            if not anim or _is_japanese_anime(m):
                 continue
         else:
             if anim:
@@ -292,7 +363,6 @@ def _fetch_trending(cat, flt):
     if len(chosen) >= 3:
         return [make_tmdb_item(m, cat, media) for m in chosen]
 
-    # Если в трендах недели мало мультфильмов — подтягиваем популярные свежие через discover
     fallback_flt = dict(flt, kp_sort="new")
     return fetch_tmdb_pool(cat, fallback_flt)
 
@@ -350,7 +420,7 @@ def fetch_tmdb_pool(cat, flt):
     s_type = flt.get("s_type", "TV_SERIES")
     s_status = flt.get("s_status", "any")
 
-    ck = f"tmdb_v7:{cat}:{media}:{','.join(genres)}:{','.join(themes)}:{country_key}:{era}:{m_rel}:{s_type}:{s_status}:{sort_key}"
+    ck = f"tmdb_v8:{cat}:{media}:{','.join(genres)}:{','.join(themes)}:{country_key}:{era}:{m_rel}:{s_type}:{s_status}:{sort_key}"
     cached = CACHE.get(ck)
     if cached is not None:
         return cached
@@ -389,8 +459,7 @@ def fetch_tmdb_pool(cat, flt):
     if cat == "cartoon":
         g_list = [str(ANIMATION_GENRE_ID)] + [g for g in genres if g != str(ANIMATION_GENRE_ID)]
         params["with_genres"] = ",".join(g_list)
-        if country_key != "jp":
-            params["without_keywords"] = ANIME_KEYWORD_ID
+        params["without_keywords"] = ANIME_KEYWORD_ID
         if not is_m:
             params["without_genres"] = "10763,10764,10767"
     else:
@@ -425,7 +494,7 @@ def fetch_tmdb_pool(cat, flt):
         params["vote_average.gte"] = 7.0 if is_m else 7.2
         params["vote_count.gte"] = 60 if narrow else (250 if is_m else 120)
 
-    exclude_jp = (cat == "cartoon") and (country_key != "jp")
+    exclude_jp = cat == "cartoon"
     max_pages = 3 if cat == "cartoon" else 2
     items = _query_discover(cat, media, params, max_pages=max_pages, exclude_jp=exclude_jp)
 
@@ -484,6 +553,43 @@ def _extract_watch_lines(d, is_m):
     return lines
 
 
+def _extract_keywords_ru(d, is_m, existing_genres_low):
+    kw_block = d.get("keywords") or {}
+    raw_list = (kw_block.get("keywords") if is_m else kw_block.get("results")) or []
+
+    mapped = []
+    to_translate = []
+    seen = set(existing_genres_low)
+
+    for kw in raw_list:
+        name = (kw.get("name") or "").strip()
+        low = name.lower()
+        if not name or low in _TMDB_NOISE_KW or len(name) > 32:
+            continue
+        ru = _TMDB_KW_RU.get(low)
+        if ru:
+            if ru.lower() not in seen:
+                seen.add(ru.lower())
+                mapped.append(ru)
+        elif len(to_translate) < 4:
+            to_translate.append(name)
+        if len(mapped) >= 5:
+            break
+
+    need = max(0, 5 - len(mapped))
+    if need > 0 and to_translate:
+        tr_list = translate_batch(to_translate[:need], "en", "ru")
+        for w in tr_list:
+            low = w.lower()
+            if w and low not in seen:
+                seen.add(low)
+                mapped.append(low)
+            if len(mapped) >= 5:
+                break
+
+    return mapped[:5]
+
+
 def hydrate_tmdb(item):
     out = dict(item)
     tid = out["tmdb_id"]
@@ -498,13 +604,17 @@ def hydrate_tmdb(item):
 
     is_m = media == "movie"
     cat = out["cat"]
-    ck = f"detail:tmdb_v7:{cat}:{media}:{tid}"
+    ck = f"detail:tmdb_v8:{cat}:{media}:{tid}"
     cached = CACHE.get(ck)
     if cached is not None:
         out.update(cached)
         return out
 
-    d = _tmdb_get(f"/{media}/{tid}", {"language": "ru-RU", "append_to_response": "watch/providers"}, timeout=8)
+    d = _tmdb_get(
+        f"/{media}/{tid}",
+        {"language": "ru-RU", "append_to_response": "watch/providers,keywords"},
+        timeout=8,
+    )
     if not d:
         out["meta"] = out.get("short_meta", "TMDB")
         out["desc"] = "Описание временно недоступно — попробуй найти тайтл на Кинопоиске."
@@ -544,15 +654,19 @@ def hydrate_tmdb(item):
         if st_ru:
             parts.append(st_ru)
 
-    genres = ", ".join(g["name"].lower() for g in (d.get("genres") or [])[:4] if g.get("name"))
+    g_list = [g["name"].lower() for g in (d.get("genres") or [])[:5] if g.get("name")]
+    kw_list = _extract_keywords_ru(d, is_m, g_list)
     countries = ", ".join(
         c.get("name") or c.get("iso_3166_1", "")
         for c in (d.get("production_countries") or [])[:2]
         if c.get("name") or c.get("iso_3166_1")
     )
+
     extra_parts = []
-    if genres:
-        extra_parts.append(f"🏷 {genres}")
+    if g_list:
+        extra_parts.append(f"🏷 Жанры: {', '.join(g_list)}")
+    if kw_list:
+        extra_parts.append(f"🔖 Теги: {', '.join(kw_list)}")
     if countries:
         extra_parts.append(f"🌍 {countries}")
     extra_parts.extend(_extract_watch_lines(d, is_m))
