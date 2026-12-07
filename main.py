@@ -80,8 +80,15 @@ from tmdb import (
 bot = telebot.TeleBot(TOKEN, parse_mode="HTML")
 USER_STATE = {}
 
-CAT_ICONS = {"game": "🎮", "movie": "🎬", "series": "📺", "anime": "⛩"}
-FAV_TABS = [("all", "Все"), ("game", "🎮"), ("movie", "🎬"), ("series", "📺"), ("anime", "⛩")]
+CAT_ICONS = {"game": "🎮", "movie": "🎬", "series": "📺", "cartoon": "🎨", "anime": "⛩"}
+FAV_TABS = [
+    ("all", "Все"),
+    ("game", "🎮"),
+    ("movie", "🎬"),
+    ("series", "📺"),
+    ("cartoon", "🎨"),
+    ("anime", "⛩"),
+]
 
 
 # ---------- Состояние сессии и гибридный выбор движка ----------
@@ -102,21 +109,35 @@ def get_shown_set(uid, scope_key):
     return scopes[scope_key]
 
 
+def tmdb_media_for(cat, flt):
+    if cat == "movie":
+        return "movie"
+    if cat == "series":
+        return "tv"
+    if cat == "cartoon":
+        return flt.get("c_type", "movie")
+    return "movie"
+
+
 def use_kp_engine(cat, flt):
-    """Определяет, пойдёт ли запрос кино/сериалов в Кинопоиск или в TMDB."""
+    """Определяет, пойдёт ли запрос кино/сериалов/мультфильмов в Кинопоиск или в TMDB."""
     if not TMDB_API_KEY:
         return True
     if not KP_API_KEY:
         return False
-    # Российские тайтлы без TMDB-тем/трендов/статуса лучше ранжирует Кинопоиск
-    if (
-        flt.get("kp_country") == "ru"
-        and not flt.get("themes")
-        and flt.get("kp_sort") != "trend"
-        and (cat == "movie" or flt.get("s_status", "any") == "any")
-    ):
-        return True
-    return False
+    if flt.get("kp_country") != "ru":
+        return False
+    if flt.get("themes") or flt.get("kp_sort") == "trend":
+        return False
+    if cat == "series" and flt.get("s_status", "any") != "any":
+        return False
+    if cat == "cartoon":
+        # У КП в одном запросе только 1 жанр (уже занят «мультфильм»), поэтому при доп. жанрах или статусе идём в TMDB
+        if flt.get("genres"):
+            return False
+        if flt.get("c_type") == "tv" and flt.get("s_status", "any") != "any":
+            return False
+    return True
 
 
 def pick_unseen(uid, scope_key, pool, limit):
@@ -145,9 +166,9 @@ def hydrate_item(item):
         return hydrate_game(item)
     if item["cat"] == "anime":
         return hydrate_anime(item)
-    if item.get("source") == "tmdb" or item["id"].startswith(("tm:", "ts:")):
+    if item.get("source") == "tmdb" or item["id"].startswith(("tm:", "ts:", "tcm:", "tct:")):
         return hydrate_tmdb(item)
-    return hydrate_kp(item)
+    return hydrate_kp(item, with_sources=True)
 
 
 # ---------- Безопасное редактирование и сборка карточки ----------
@@ -186,9 +207,13 @@ def build_card_caption(item):
         header_lines.append(esc(item["extra"]))
 
     header = "\n".join(header_lines)
-    budget = max(120, 960 - len(header))
+    budget = max(100, 950 - len(header))
     desc = trim(item.get("desc", ""), budget)
-    return f"{header}\n\n{esc(desc)}"
+    cap = f"{header}\n\n{esc(desc)}"
+    if len(cap) > 1015:
+        desc = trim(item.get("desc", ""), max(80, budget - (len(cap) - 1005)))
+        cap = f"{header}\n\n{esc(desc)}"
+    return cap
 
 
 # ---------- Клавиатуры ----------
@@ -203,7 +228,10 @@ def kb_main():
         types.InlineKeyboardButton("🎬 Фильмы", callback_data="cat:movie"),
         types.InlineKeyboardButton("📺 Сериалы", callback_data="cat:series"),
     )
-    kb.row(types.InlineKeyboardButton("🔎 Похожее по названию", callback_data="sim_menu"))
+    kb.row(
+        types.InlineKeyboardButton("🎨 Мультфильмы", callback_data="cat:cartoon"),
+        types.InlineKeyboardButton("🔎 Похожее", callback_data="sim_menu"),
+    )
     kb.row(
         types.InlineKeyboardButton("🎲 Полный рандом", callback_data="rnd"),
         types.InlineKeyboardButton("⭐ Избранное", callback_data="favs:all:0"),
@@ -271,23 +299,36 @@ def render_constructor(cat, flt):
         )
 
     else:
-        is_m = cat == "movie"
         has_tmdb = bool(TMDB_API_KEY)
         kp_mode = use_kp_engine(cat, flt)
         src_badge = "Кинопоиск • РФ" if kp_mode else "TMDB"
-        head = f"🎬 <b>Конструктор: Фильмы ({src_badge})</b>" if is_m else f"📺 <b>Конструктор: Сериалы ({src_badge})</b>"
         e_lbl = era_label(flt["era"])
+        titles_map = {
+            "movie": f"🎬 <b>Конструктор: Фильмы ({src_badge})</b>",
+            "series": f"📺 <b>Конструктор: Сериалы ({src_badge})</b>",
+            "cartoon": f"🎨 <b>Конструктор: Мультфильмы ({src_badge})</b>",
+        }
+        head = titles_map[cat]
+        media = tmdb_media_for(cat, flt)
 
         if has_tmdb:
             sel_g = flt.get("genres") or []
             sel_t = flt.get("themes") or []
-            g_lbl = ", ".join(tmdb_genre_name(cat, g) for g in sel_g) if sel_g else "Любые"
+            g_lbl = ", ".join(tmdb_genre_name(media, g) for g in sel_g) if sel_g else "Любые"
             t_lbl = ", ".join(tmdb_theme_name(t) for t in sel_t) if sel_t else "Нет"
-            extra_lines = (
-                f"\n• Релиз: <b>{LABELS['m_rel'][flt['m_rel']]}</b>"
-                if is_m
-                else f"\n• Формат: <b>{LABELS['s_type'][flt['s_type']]}</b> • Статус: <b>{LABELS['s_status'][flt['s_status']]}</b>"
-            )
+
+            if cat == "movie":
+                extra_lines = f"\n• Релиз: <b>{LABELS['m_rel'][flt['m_rel']]}</b>"
+            elif cat == "series":
+                extra_lines = f"\n• Формат: <b>{LABELS['s_type'][flt['s_type']]}</b> • Статус: <b>{LABELS['s_status'][flt['s_status']]}</b>"
+            else:
+                sub = (
+                    f"Релиз: <b>{LABELS['m_rel'][flt['m_rel']]}</b>"
+                    if flt["c_type"] == "movie"
+                    else f"Статус: <b>{LABELS['s_status'][flt['s_status']]}</b>"
+                )
+                extra_lines = f"\n• Формат: <b>{LABELS['c_type'][flt['c_type']]}</b> • {sub}"
+
             text = (
                 f"{head}\n\n"
                 f"• Жанры: <b>{esc(g_lbl)}</b>\n"
@@ -304,35 +345,57 @@ def render_constructor(cat, flt):
                 types.InlineKeyboardButton(LABELS["kp_country"][flt["kp_country"]], callback_data="cyc:kp_country"),
                 types.InlineKeyboardButton(f"📅 {e_lbl}", callback_data="cyc:era"),
             )
-            if is_m:
+            if cat == "movie":
                 kb.row(
                     types.InlineKeyboardButton(LABELS["m_rel"][flt["m_rel"]], callback_data="cyc:m_rel"),
                     types.InlineKeyboardButton(LABELS["kp_sort"][flt["kp_sort"]], callback_data="cyc:kp_sort"),
                 )
-            else:
+            elif cat == "series":
                 kb.row(
                     types.InlineKeyboardButton(LABELS["s_type"][flt["s_type"]], callback_data="cyc:s_type"),
                     types.InlineKeyboardButton(LABELS["s_status"][flt["s_status"]], callback_data="cyc:s_status"),
                 )
                 kb.row(types.InlineKeyboardButton(LABELS["kp_sort"][flt["kp_sort"]], callback_data="cyc:kp_sort"))
+            else:
+                if flt["c_type"] == "movie":
+                    kb.row(
+                        types.InlineKeyboardButton(LABELS["c_type"][flt["c_type"]], callback_data="cyc:c_type"),
+                        types.InlineKeyboardButton(LABELS["m_rel"][flt["m_rel"]], callback_data="cyc:m_rel"),
+                    )
+                else:
+                    kb.row(
+                        types.InlineKeyboardButton(LABELS["c_type"][flt["c_type"]], callback_data="cyc:c_type"),
+                        types.InlineKeyboardButton(LABELS["s_status"][flt["s_status"]], callback_data="cyc:s_status"),
+                    )
+                kb.row(types.InlineKeyboardButton(LABELS["kp_sort"][flt["kp_sort"]], callback_data="cyc:kp_sort"))
         else:
             g_lbl = kp_genre_name(flt.get("kp_genre"))
-            extra_s = "" if is_m else f"\n• Формат: <b>{LABELS['s_type'][flt['s_type']]}</b>"
+            extra_s = ""
+            if cat == "series":
+                extra_s = f"\n• Формат: <b>{LABELS['s_type'][flt['s_type']]}</b>"
+            elif cat == "cartoon":
+                extra_s = f"\n• Формат: <b>{LABELS['c_type'][flt['c_type']]}</b>"
             text = (
                 f"{head}\n\n"
-                f"• Жанр: <b>{esc(g_lbl)}</b>\n"
-                f"• Страна: <b>{LABELS['kp_country'][flt['kp_country']]}</b>\n"
+                + ("" if cat == "cartoon" else f"• Жанр: <b>{esc(g_lbl)}</b>\n")
+                + f"• Страна: <b>{LABELS['kp_country'][flt['kp_country']]}</b>\n"
                 f"• Годы: <b>{e_lbl}</b>{extra_s}\n"
                 f"• Выборка: <b>{LABELS['kp_sort'][flt['kp_sort']]}</b>"
             )
-            kb.row(types.InlineKeyboardButton(f"🏷 Жанр: {g_lbl}", callback_data=f"tags:{cat}:kp:0"))
+            if cat != "cartoon":
+                kb.row(types.InlineKeyboardButton(f"🏷 Жанр: {g_lbl}", callback_data=f"tags:{cat}:kp:0"))
             kb.row(
                 types.InlineKeyboardButton(LABELS["kp_country"][flt["kp_country"]], callback_data="cyc:kp_country"),
                 types.InlineKeyboardButton(f"📅 {e_lbl}", callback_data="cyc:era"),
             )
-            if not is_m:
+            if cat == "series":
                 kb.row(
                     types.InlineKeyboardButton(LABELS["s_type"][flt["s_type"]], callback_data="cyc:s_type"),
+                    types.InlineKeyboardButton(LABELS["kp_sort"][flt["kp_sort"]], callback_data="cyc:kp_sort"),
+                )
+            elif cat == "cartoon":
+                kb.row(
+                    types.InlineKeyboardButton(LABELS["c_type"][flt["c_type"]], callback_data="cyc:c_type"),
                     types.InlineKeyboardButton(LABELS["kp_sort"][flt["kp_sort"]], callback_data="cyc:kp_sort"),
                 )
             else:
@@ -374,12 +437,13 @@ def render_tag_picker(cat, tab, page, flt):
         title = "🏷 <b>Жанры Кинопоиска</b>"
         hint = "Выбери жанр:"
     else:
+        media = tmdb_media_for(cat, flt)
         if tab == "theme":
             all_items = [(code, label) for code, label, _ in TMDB_THEMES]
             selected = set(flt.get("themes") or [])
             title = "🏷 <b>Темы (TMDB)</b>"
         else:
-            all_items = get_tmdb_genres(cat)
+            all_items = get_tmdb_genres(media)
             selected = set(flt.get("genres") or [])
             title = "📚 <b>Жанры (TMDB)</b>"
         kb.row(
@@ -484,8 +548,9 @@ def send_batch_list(chat_id, uid, items, header="📋 <b>Вот 5 вариант
 def fetch_cinema_hybrid(cat, flt):
     if use_kp_engine(cat, flt):
         kp_gid = flt.get("kp_genre")
-        if TMDB_API_KEY and flt.get("genres"):
-            t_name = tmdb_genre_name(cat, flt["genres"][0])
+        if cat != "cartoon" and TMDB_API_KEY and flt.get("genres"):
+            media = tmdb_media_for(cat, flt)
+            t_name = tmdb_genre_name(media, flt["genres"][0])
             kp_gid = kp_genre_id_by_name(t_name)
         pool = fetch_kp_pool(cat, flt, genre_override=kp_gid)
         if pool or not TMDB_API_KEY:
@@ -501,7 +566,7 @@ def execute_pick(chat_id, uid, mode="one"):
         return
 
     flt = st.setdefault("filters", load_user_filters(uid, cat))
-    if cat in ("movie", "series") and not TMDB_API_KEY and not KP_API_KEY:
+    if cat in ("movie", "series", "cartoon") and not TMDB_API_KEY and not KP_API_KEY:
         bot.send_message(
             chat_id,
             "⚠️ Добавь <code>TMDB_API_KEY</code> или <code>KP_API_KEY</code> в настройках Bothost → «Переменные» и перезапусти бота.",
@@ -520,7 +585,7 @@ def execute_pick(chat_id, uid, mode="one"):
                 flt["g_mode"],
                 flt["g_sort"],
             )
-        elif cat in ("movie", "series"):
+        elif cat in ("movie", "series", "cartoon"):
             pool = fetch_cinema_hybrid(cat, flt)
         else:
             pool = fetch_anime_pool(flt)
@@ -699,7 +764,7 @@ def run_status_report():
     c_used, c_max = CACHE.stats()
     errs = get_recent_errors(5)
     lines = [
-        "🩺 <b>Статус бота v6 (TMDB + КП)</b>\n",
+        "🩺 <b>Статус бота</b>\n",
         *checks,
         "",
         f"📦 <b>Кэш в RAM:</b> {c_used} / {c_max}",
@@ -721,7 +786,7 @@ def cmd_start(msg):
     get_state(msg.from_user.id)["await_sim"] = None
     bot.send_message(
         msg.chat.id,
-        "🎲 <b>Вечерний подборщик v6</b>\n\nВыбирай категорию, настраивай фильтры или ищи похожие тайтлы.\n<i>Диагностика API: /status</i>",
+        "🎲 <b>Вечерняя рулетка</b>\n\nВыбирай категорию, настраивай фильтры или ищи похожие тайтлы:",
         reply_markup=kb_main(),
     )
 
@@ -759,7 +824,7 @@ def on_cb(call):
         return
 
     if data == "menu":
-        safe_edit(chat_id, call.message, "🎲 <b>Главное меню</b> — что подбираем?", kb_main())
+        safe_edit(chat_id, call.message, "🎲 <b>Вечерняя рулетка</b> — что подбираем?", kb_main())
         return
 
     # --- Избранное ---
@@ -799,7 +864,7 @@ def on_cb(call):
 
     # --- Полный рандом ---
     if data == "rnd":
-        cats = ["game", "anime"] + (["movie", "series"] if (TMDB_API_KEY or KP_API_KEY) else [])
+        cats = ["game", "anime"] + (["movie", "series", "cartoon"] if (TMDB_API_KEY or KP_API_KEY) else [])
         cat = random.choice(cats)
         flt = load_user_filters(uid, cat)
         if cat == "game":
@@ -885,14 +950,18 @@ def on_cb(call):
         cat = st.get("cat", "game")
         flt = st.setdefault("filters", load_user_filters(uid, cat))
         opts = list(CYCLES[field])
-        # Без TMDB скрываем режим «В тренде недели»
         if field == "kp_sort" and not TMDB_API_KEY and "trend" in opts:
             opts.remove("trend")
         cur = flt.get(field, opts[0])
         new_val = opts[(opts.index(cur) + 1) % len(opts)] if cur in opts else opts[0]
         flt[field] = new_val
 
-        # Синхронизация «Новинок» и новой сетки годов
+        # При смене формата мультфильмов (movie <-> tv) оставляем только валидные жанры TMDB
+        if field == "c_type" and TMDB_API_KEY and flt.get("genres"):
+            valid_ids = {k for k, _ in get_tmdb_genres(new_val)}
+            flt["genres"] = [g for g in flt["genres"] if g in valid_ids]
+
+        # Синхронизация «Новинок» и сетки годов
         if field in ("kp_sort", "a_sort") and new_val == "new":
             flt["era"] = "fresh"
         elif field == "era" and new_val not in ("any", "fresh", "y20s"):
@@ -981,6 +1050,7 @@ def on_cb(call):
             types.InlineKeyboardButton("🎬 Похожий фильм", callback_data="sim_ask:movie"),
             types.InlineKeyboardButton("📺 Похожий сериал", callback_data="sim_ask:series"),
         )
+        kb.row(types.InlineKeyboardButton("🎨 Похожий мультфильм", callback_data="sim_ask:cartoon"))
         kb.row(types.InlineKeyboardButton("🏠 В меню", callback_data="menu"))
         safe_edit(chat_id, call.message, "🔎 <b>Похожее по названию</b>\n\nВ какой категории ищем аналоги?", kb)
         return
@@ -993,6 +1063,7 @@ def on_cb(call):
             "anime": "например: <code>Поднятие уровня в одиночку</code> или <code>Тетрадь смерти</code>",
             "movie": "например: <code>Начало</code> или <code>Джентльмены</code>",
             "series": "например: <code>Триггер</code>, <code>Во все тяжкие</code> или <code>Тьма</code>",
+            "cartoon": "например: <code>Аркейн</code>, <code>Гравити Фолз</code> или <code>Зверополис</code>",
         }[cat]
         kb = types.InlineKeyboardMarkup()
         kb.row(types.InlineKeyboardButton("❌ Отмена", callback_data="menu"))
@@ -1001,14 +1072,14 @@ def on_cb(call):
 
 def find_similar_cinema_hybrid(query, cat, banned, limit=5):
     if TMDB_API_KEY:
-        src = search_tmdb_first(query, cat)
-        if src:
+        src, media = search_tmdb_first(query, cat)
+        if src and media:
             is_ru = (src.get("original_language") == "ru") or ("RU" in (src.get("origin_country") or []))
             if is_ru and KP_API_KEY:
                 kp_name, kp_items = find_similar_kp(query, cat, banned, limit)
                 if kp_items:
                     return kp_name, kp_items
-            t_name, t_items = find_similar_tmdb(query, cat, banned, limit, src=src)
+            t_name, t_items = find_similar_tmdb(query, cat, banned, limit, src=src, media=media)
             if t_items:
                 return t_name, t_items
     if KP_API_KEY:
@@ -1061,10 +1132,23 @@ def on_text(msg):
     send_batch_list(msg.chat.id, uid, items, f"🔎 <b>Похожее на «{esc(src_name or query)}»:</b>")
 
 
+def setup_bot_menu():
+    try:
+        bot.set_my_commands([
+            types.BotCommand("start", "Главное меню"),
+            types.BotCommand("fav", "Избранное"),
+            types.BotCommand("status", "Статус API и квота"),
+        ])
+        bot.set_chat_menu_button(menu_button=types.MenuButtonCommands())
+    except Exception as e:
+        print(f"setup_bot_menu error: {e}", flush=True)
+
+
 if __name__ == "__main__":
     try:
         bot.remove_webhook()
     except Exception:
         pass
-    print("Evening Picker Bot v6 started!", flush=True)
+    setup_bot_menu()
+    print("Evening Roulette Bot started!", flush=True)
     bot.infinity_polling(timeout=20, long_polling_timeout=15)
