@@ -15,6 +15,7 @@ if not TOKEN:
     raise RuntimeError("Не найден BOT_TOKEN в переменных окружения!")
 
 KP_API_KEY = os.environ.get("KP_API_KEY", "").strip()
+TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "").strip()
 
 DATA_DIR = os.environ.get("DATA_DIR", ".")
 os.makedirs(DATA_DIR, exist_ok=True)
@@ -24,8 +25,9 @@ HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36",
     "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
 }
-SHIKI_HEADERS = {"User-Agent": "EveningRouletteBot/5.0"}
+SHIKI_HEADERS = {"User-Agent": "EveningRouletteBot/6.0"}
 KP_BASE = "https://kinopoiskapiunofficial.tech"
+TMDB_BASE = "https://api.themoviedb.org/3"
 SHIKI_BASE = "https://shikimori.one"
 ANILIST_URL = "https://graphql.anilist.co"
 
@@ -76,7 +78,7 @@ def get_recent_errors(n=5):
 # ---------- Ограниченный TTL-кэш с LRU-вытеснением ----------
 
 class TTLCache:
-    def __init__(self, max_size=450, default_ttl=6 * 3600):
+    def __init__(self, max_size=500, default_ttl=6 * 3600):
         self.max_size = max_size
         self.default_ttl = default_ttl
         self._data = OrderedDict()
@@ -116,7 +118,7 @@ class TTLCache:
             return len(self._data), self.max_size
 
 
-CACHE = TTLCache(max_size=450, default_ttl=6 * 3600)
+CACHE = TTLCache(max_size=500, default_ttl=6 * 3600)
 
 
 # ---------- Потокобезопасное атомарное хранилище ----------
@@ -157,7 +159,7 @@ def _infer_cat(item_id):
         return "game"
     if item_id.startswith("anime:"):
         return "anime"
-    if item_id.startswith("series:"):
+    if item_id.startswith(("series:", "ts:")):
         return "series"
     return "movie"
 
@@ -169,7 +171,6 @@ def get_db(uid):
         if not isinstance(u, dict):
             u = {"seen": {}, "favs": [], "filters": {}}
             STORAGE[k] = u
-        # Мягкая миграция старого формата seen (list -> dict)
         if isinstance(u.get("seen"), list):
             u["seen"] = {
                 iid: {"title": iid, "cat": _infer_cat(iid)}
@@ -360,7 +361,31 @@ def translate_text(text, sl="en", tl="ru", limit=550):
     return text
 
 
-# ---------- Общие фильтры и сохранение настроек конструктора ----------
+# ---------- Общие фильтры, новая сетка годов и сохранение настроек ----------
+
+def era_label(era):
+    cy = current_year()
+    return {
+        "any": "Любые годы",
+        "fresh": f"🔥 {cy - 1}–{cy}",
+        "y20s": "🆕 2020–2024",
+        "y10s": "2010–2019",
+        "y00s": "2000–2009",
+        "classic": "Классика (<2000)",
+    }.get(era, "Любые годы")
+
+
+def era_bounds(era):
+    cy = current_year()
+    return {
+        "any": (1970, cy),
+        "fresh": (cy - 1, cy),
+        "y20s": (2020, 2024),
+        "y10s": (2010, 2019),
+        "y00s": (2000, 2009),
+        "classic": (1950, 1999),
+    }.get(era, (1970, cy))
+
 
 LABELS = {
     "g_region": {"ru": "🇷🇺 РФ (₽)", "kz": "🌍 Все / КЗ (₸)"},
@@ -374,18 +399,13 @@ LABELS = {
     },
     "g_mode": {"any": "Любой режим", "solo": "👤 Одиночная", "coop": "👥 Кооп / Онлайн"},
     "g_sort": {"pop": "🔥 Актуальные", "new": "🆕 Новинки", "rev": "⭐ Лучшие отзывы"},
-    "era": {
-        "any": "Любые годы",
-        "new": "🆕 2022+",
-        "mid": "2015–2021",
-        "old": "2000–2014",
-        "classic": "Классика (<2000)",
-    },
+    "era": {k: era_label(k) for k in ("any", "fresh", "y20s", "y10s", "y00s", "classic")},
     "kp_sort": {
-        "hits": "🔥 Хиты (7.5+)",
-        "top": "⭐ Топ рейтинг (8.0+)",
-        "new": "🆕 Новинки (6.8+)",
-        "gems": "🔍 Жемчужины (7.0–7.6)",
+        "hits": "🔥 Хиты",
+        "trend": "📈 В тренде недели",
+        "top": "⭐ Топ рейтинг",
+        "new": "🆕 Новинки",
+        "gems": "🔍 Жемчужины",
     },
     "kp_country": {
         "any": "🌍 Любая страна",
@@ -396,7 +416,9 @@ LABELS = {
         "jp": "🇯🇵 Япония",
         "fr": "🇫🇷 Франция",
     },
+    "m_rel": {"digital": "💿 В цифре (HD)", "any": "🌐 Любой релиз"},
     "s_type": {"TV_SERIES": "📺 Сериалы", "MINI_SERIES": "🎞 Мини-сериалы"},
+    "s_status": {"any": "Любой статус", "ended": "✅ Завершён", "ongoing": "🔥 Выходит"},
     "a_kind": {"any": "Любой формат", "tv": "📺 TV-сериал", "movie": "🎬 Полнометражка", "ova": "🎞 OVA / ONA"},
     "a_status": {"any": "Любой статус", "released": "✅ Вышедшее", "ongoing": "🔥 Онгоинг"},
     "a_sort": {"pop": "🔥 Популярное (7.5+)", "top": "⭐ Топ рейтинг (8.0+)", "new": "🆕 Свежее (7.0+)"},
@@ -407,34 +429,42 @@ CYCLES = {
     "g_price": ["any", "sale", "u500", "u1500", "paid", "free"],
     "g_mode": ["any", "solo", "coop"],
     "g_sort": ["pop", "new", "rev"],
-    "era": ["any", "new", "mid", "old", "classic"],
-    "kp_sort": ["hits", "top", "new", "gems"],
+    "era": ["any", "fresh", "y20s", "y10s", "y00s", "classic"],
+    "kp_sort": ["hits", "trend", "top", "new", "gems"],
     "kp_country": ["any", "ru", "us", "kr", "gb", "jp", "fr"],
+    "m_rel": ["digital", "any"],
     "s_type": ["TV_SERIES", "MINI_SERIES"],
+    "s_status": ["any", "ended", "ongoing"],
     "a_kind": ["any", "tv", "movie", "ova"],
     "a_status": ["any", "released", "ongoing"],
     "a_sort": ["pop", "top", "new"],
 }
 
 
-def era_bounds(era):
-    cy = current_year()
-    return {
-        "any": (1970, cy),
-        "new": (2022, cy),
-        "mid": (2015, 2021),
-        "old": (2000, 2014),
-        "classic": (1950, 1999),
-    }.get(era, (1970, cy))
-
-
 def default_filters(cat):
     if cat == "game":
         return {"tags": ["615955"], "g_region": "ru", "g_price": "any", "g_mode": "any", "g_sort": "pop"}
     if cat == "movie":
-        return {"genre": None, "kp_country": "any", "era": "any", "kp_sort": "hits"}
+        return {
+            "genres": [],
+            "themes": [],
+            "kp_genre": None,
+            "kp_country": "any",
+            "era": "any",
+            "m_rel": "digital",
+            "kp_sort": "hits",
+        }
     if cat == "series":
-        return {"genre": None, "kp_country": "any", "era": "any", "kp_sort": "hits", "s_type": "TV_SERIES"}
+        return {
+            "genres": [],
+            "themes": [],
+            "kp_genre": None,
+            "kp_country": "any",
+            "era": "any",
+            "s_type": "TV_SERIES",
+            "s_status": "any",
+            "kp_sort": "hits",
+        }
     return {"tags": [], "a_kind": "any", "a_status": "any", "era": "any", "a_sort": "pop"}
 
 
@@ -448,7 +478,7 @@ def load_user_filters(uid, cat):
                     continue
                 if k in CYCLES and v not in CYCLES[k]:
                     continue
-                if k == "tags":
+                if k in ("tags", "genres", "themes"):
                     base[k] = list(v) if isinstance(v, list) else base[k]
                 else:
                     base[k] = v
