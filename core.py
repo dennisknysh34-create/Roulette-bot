@@ -25,7 +25,7 @@ HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0 Safari/537.36",
     "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
 }
-SHIKI_HEADERS = {"User-Agent": "EveningRouletteBot/6.0"}
+SHIKI_HEADERS = {"User-Agent": "EveningRouletteBot/1.0"}
 KP_BASE = "https://kinopoiskapiunofficial.tech"
 TMDB_BASE = "https://api.themoviedb.org/3"
 SHIKI_BASE = "https://shikimori.one"
@@ -40,7 +40,7 @@ def today_str():
     return datetime.datetime.now().strftime("%Y-%m-%d")
 
 
-# ---------- Потокобезопасные HTTP-сессии с переиспользованием соединений ----------
+# ---------- Потокобезопасные HTTP-сессии ----------
 
 _TLS = threading.local()
 
@@ -78,7 +78,7 @@ def get_recent_errors(n=5):
 # ---------- Ограниченный TTL-кэш с LRU-вытеснением ----------
 
 class TTLCache:
-    def __init__(self, max_size=500, default_ttl=6 * 3600):
+    def __init__(self, max_size=550, default_ttl=6 * 3600):
         self.max_size = max_size
         self.default_ttl = default_ttl
         self._data = OrderedDict()
@@ -118,7 +118,7 @@ class TTLCache:
             return len(self._data), self.max_size
 
 
-CACHE = TTLCache(max_size=500, default_ttl=6 * 3600)
+CACHE = TTLCache(max_size=550, default_ttl=6 * 3600)
 
 
 # ---------- Потокобезопасное атомарное хранилище ----------
@@ -159,6 +159,8 @@ def _infer_cat(item_id):
         return "game"
     if item_id.startswith("anime:"):
         return "anime"
+    if item_id.startswith(("tcm:", "tct:")):
+        return "cartoon"
     if item_id.startswith(("series:", "ts:")):
         return "series"
     return "movie"
@@ -361,7 +363,7 @@ def translate_text(text, sl="en", tl="ru", limit=550):
     return text
 
 
-# ---------- Общие фильтры, новая сетка годов и сохранение настроек ----------
+# ---------- Общие фильтры, сетка годов и сохранение настроек ----------
 
 def era_label(era):
     cy = current_year()
@@ -419,6 +421,7 @@ LABELS = {
     "m_rel": {"digital": "💿 В цифре (HD)", "any": "🌐 Любой релиз"},
     "s_type": {"TV_SERIES": "📺 Сериалы", "MINI_SERIES": "🎞 Мини-сериалы"},
     "s_status": {"any": "Любой статус", "ended": "✅ Завершён", "ongoing": "🔥 Выходит"},
+    "c_type": {"movie": "🎬 Полнометражные", "tv": "📺 Мультсериалы"},
     "a_kind": {"any": "Любой формат", "tv": "📺 TV-сериал", "movie": "🎬 Полнометражка", "ova": "🎞 OVA / ONA"},
     "a_status": {"any": "Любой статус", "released": "✅ Вышедшее", "ongoing": "🔥 Онгоинг"},
     "a_sort": {"pop": "🔥 Популярное (7.5+)", "top": "⭐ Топ рейтинг (8.0+)", "new": "🆕 Свежее (7.0+)"},
@@ -435,6 +438,7 @@ CYCLES = {
     "m_rel": ["digital", "any"],
     "s_type": ["TV_SERIES", "MINI_SERIES"],
     "s_status": ["any", "ended", "ongoing"],
+    "c_type": ["movie", "tv"],
     "a_kind": ["any", "tv", "movie", "ova"],
     "a_status": ["any", "released", "ongoing"],
     "a_sort": ["pop", "top", "new"],
@@ -462,6 +466,18 @@ def default_filters(cat):
             "kp_country": "any",
             "era": "any",
             "s_type": "TV_SERIES",
+            "s_status": "any",
+            "kp_sort": "hits",
+        }
+    if cat == "cartoon":
+        return {
+            "genres": [],
+            "themes": [],
+            "kp_genre": None,
+            "kp_country": "any",
+            "era": "any",
+            "c_type": "movie",
+            "m_rel": "digital",
             "s_status": "any",
             "kp_sort": "hits",
         }
