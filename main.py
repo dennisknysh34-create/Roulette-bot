@@ -132,7 +132,6 @@ def use_kp_engine(cat, flt):
     if cat == "series" and flt.get("s_status", "any") != "any":
         return False
     if cat == "cartoon":
-        # У КП в одном запросе только 1 жанр (уже занят «мультфильм»), поэтому при доп. жанрах или статусе идём в TMDB
         if flt.get("genres"):
             return False
         if flt.get("c_type") == "tv" and flt.get("s_status", "any") != "any":
@@ -530,7 +529,10 @@ def send_batch_list(chat_id, uid, items, header="📋 <b>Вот 5 вариант
     kb = types.InlineKeyboardMarkup()
     num_btns = []
     for i, it in enumerate(items, 1):
-        lines.append(f"<b>{i}.</b> {esc(it['title'])}\n    <i>{esc(it['short_meta'])}</i>")
+        entry = f"<b>{i}.</b> {esc(it['title'])}\n    <i>{esc(it['short_meta'])}</i>"
+        if it.get("short_tags"):
+            entry += f"\n    🏷 <i>{esc(it['short_tags'])}</i>"
+        lines.append(entry)
         num_btns.append(types.InlineKeyboardButton(str(i), callback_data=f"pick:{i - 1}"))
 
     lines.append("\n<i>Нажми на номер, чтобы открыть подробную карточку:</i>")
@@ -956,12 +958,10 @@ def on_cb(call):
         new_val = opts[(opts.index(cur) + 1) % len(opts)] if cur in opts else opts[0]
         flt[field] = new_val
 
-        # При смене формата мультфильмов (movie <-> tv) оставляем только валидные жанры TMDB
         if field == "c_type" and TMDB_API_KEY and flt.get("genres"):
             valid_ids = {k for k, _ in get_tmdb_genres(new_val)}
             flt["genres"] = [g for g in flt["genres"] if g in valid_ids]
 
-        # Синхронизация «Новинок» и сетки годов
         if field in ("kp_sort", "a_sort") and new_val == "new":
             flt["era"] = "fresh"
         elif field == "era" and new_val not in ("any", "fresh", "y20s"):
