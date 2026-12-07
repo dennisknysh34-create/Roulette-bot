@@ -1,6 +1,5 @@
-import random
+from concurrent.futures import ThreadPoolExecutor
 import time
-from urllib.parse import quote_plus
 
 from core import (
     CACHE,
@@ -13,6 +12,15 @@ from core import (
     log_error,
     trim,
 )
+
+# Сопоставление составных названий жанров TMDB -> Кинопоиск для гибридного роутинга РФ
+_TMDB_TO_KP_GENRE = {
+    "боевик и приключения": "боевик",
+    "нф и фэнтези": "фантастика",
+    "война и политика": "военный",
+    "телевизионный фильм": "драма",
+    "детский": "детский",
+}
 
 
 def _kp_headers():
@@ -88,6 +96,17 @@ def kp_genre_name(gid):
     return "Выбран"
 
 
+def kp_genre_id_by_name(name):
+    if not name:
+        return None
+    low = name.strip().lower()
+    low = _TMDB_TO_KP_GENRE.get(low, low)
+    for k, v in get_kp_filters()["genres"]:
+        if v.lower() == low:
+            return k
+    return None
+
+
 def is_valid_kp_poster(url):
     if not url:
         return False
@@ -125,6 +144,7 @@ def make_kp_item(m, cat):
 
     return {
         "id": f"kp:{fid}",
+        "source": "kp",
         "cat": cat,
         "kp_id": fid,
         "title": title,
@@ -134,7 +154,7 @@ def make_kp_item(m, cat):
         "image": poster,
         "url": f"https://www.kinopoisk.ru/film/{fid}/",
         "url_label": "🎬 Открыть на Кинопоиске",
-        "trailer_q": f"{ru} {year or ''} трейлер русский",
+        "trailer_q": f"{ru} {year or ''} трейлер русский".strip(),
     }
 
 
@@ -177,32 +197,30 @@ def _query_kp_pages(cat, params, r_from, y_from, y_to, max_pages=2):
     return items
 
 
-def fetch_kp_pool(cat, flt):
+def fetch_kp_pool(cat, flt, genre_override=None):
     if not KP_API_KEY:
         return []
     f_type = "FILM" if cat == "movie" else flt.get("s_type", "TV_SERIES")
-    genre = flt.get("genre")
+    genre = genre_override if genre_override is not None else flt.get("kp_genre")
     country_key = flt.get("kp_country", "any")
     era = flt.get("era", "any")
     sort_key = flt.get("kp_sort", "hits")
 
-    ck = f"kp_v5:{f_type}:{genre}:{country_key}:{era}:{sort_key}"
+    ck = f"kp_v6:{f_type}:{genre}:{country_key}:{era}:{sort_key}"
     cached = CACHE.get(ck)
     if cached is not None:
         return cached
 
     cy = current_year()
     y_from, y_to = era_bounds(era)
-    r_from, r_to = 7.5, 10.0
+    r_from, r_to = 7.4, 10.0
 
     if sort_key == "top":
-        r_from = 8.0
+        r_from = 7.9
     elif sort_key == "new":
-        r_from = 6.8
-        # Гарантированно исключаем конфликт «старая эпоха + новинки»
-        y_from, y_to = max(y_from, cy - 3), cy
-        if y_from > y_to:
-            y_from, y_to = cy - 3, cy
+        r_from = 6.7
+        if era == "any":
+            y_from, y_to = cy - 1, cy
     elif sort_key == "gems":
         r_from, r_to = 7.0, 7.6
 
@@ -221,11 +239,10 @@ def fetch_kp_pool(cat, flt):
         if cid:
             params["countries"] = cid
 
-    # Бережём квоту: максимум 2 страницы (до 40 тайтлов) + 1 запасная при нехватке
     items = _query_kp_pages(cat, dict(params), r_from, y_from, y_to, max_pages=2)
-    if len(items) < 5 and r_from >= 7.8:
-        params["ratingFrom"] = 7.3
-        extra = _query_kp_pages(cat, dict(params), 7.3, y_from, y_to, max_pages=1)
+    if len(items) < 5 and r_from >= 7.4:
+        params["ratingFrom"] = 6.8
+        extra = _query_kp_pages(cat, dict(params), 6.8, y_from, y_to, max_pages=1)
         seen_ids = {x["id"] for x in items}
         for it in extra:
             if it["id"] not in seen_ids:
@@ -248,7 +265,6 @@ def hydrate_kp(item):
 
     d = _kp_get(f"/api/v2.2/films/{fid}", timeout=8)
     if not d:
-        # Не кэшируем промах сети
         out["meta"] = out.get("short_meta", "Кинопоиск")
         out["desc"] = "Описание временно недоступно — открой страницу на Кинопоиске."
         return out
@@ -260,33 +276,42 @@ def hydrate_kp(item):
     title = f"{ru} ({orig})" if orig else ru
 
     parts = ["🎬 Фильм" if out["cat"] == "movie" else "📺 Сериал"]
+    short_parts = []
     if d.get("ratingKinopoisk"):
         parts.append(f"⭐ КП {d['ratingKinopoisk']}")
+        short_parts.append(f"⭐ {d['ratingKinopoisk']}")
     if d.get("ratingImdb"):
         parts.append(f"IMDb {d['ratingImdb']}")
     if d.get("year"):
         parts.append(f"📅 {d['year']}")
+        short_parts.append(str(d["year"]))
     if d.get("filmLength"):
         parts.append(f"⏱ {d['filmLength']} мин")
 
-    genres = ", ".join(g["genre"] for g in (d.get("genres") or [])[:3] if g.get("genre"))
-    countries = ", ".join(c["country"] for c in (d.get("countries") or [])[:2] if c.get("country"))
+    g_list = [g["genre"] for g in (d.get("genres") or [])[:3] if g.get("genre")]
+    c_list = [c["country"] for c in (d.get("countries") or [])[:2] if c.get("country")]
+    if c_list:
+        short_parts.append(c_list[0])
+    if g_list:
+        short_parts.append(g_list[0])
+
     extra_parts = []
-    if genres:
-        extra_parts.append(f"🏷 {genres}")
-    if countries:
-        extra_parts.append(f"🌍 {countries}")
+    if g_list:
+        extra_parts.append(f"🏷 {', '.join(g_list)}")
+    if c_list:
+        extra_parts.append(f"🌍 {', '.join(c_list)}")
 
     poster = d.get("posterUrlPreview") or d.get("posterUrl")
     detail = {
         "title": title,
         "ru_title": ru,
         "orig_title": orig,
+        "short_meta": " • ".join(short_parts) or out.get("short_meta", "Кинопоиск"),
         "meta": " • ".join(parts),
         "extra": "\n".join(extra_parts),
         "desc": trim(d.get("description") or d.get("shortDescription") or "Описание отсутствует.", 460),
         "url": d.get("webUrl") or out["url"],
-        "trailer_q": f"{ru} {d.get('year') or ''} трейлер русский",
+        "trailer_q": f"{ru} {d.get('year') or ''} трейлер русский".strip(),
     }
     if is_valid_kp_poster(poster):
         detail["image"] = poster
@@ -304,7 +329,9 @@ def find_similar_kp(query, cat, banned, limit=5):
     if not films:
         return None, []
 
-    src = films[0]
+    # Предпочитаем точное совпадение типа (сериал vs фильм)
+    wanted_types = {"FILM"} if cat == "movie" else {"TV_SERIES", "MINI_SERIES"}
+    src = next((f for f in films if f.get("type") in wanted_types), films[0])
     fid = src.get("filmId")
     src_name = src.get("nameRu") or src.get("nameEn") or query
 
@@ -314,6 +341,11 @@ def find_similar_kp(query, cat, banned, limit=5):
         make_kp_item(m, cat)
         for m in sims
         if f"kp:{m.get('filmId')}" not in banned and is_valid_kp_poster(m.get("posterUrlPreview") or m.get("posterUrl"))
-    ]
-    random.shuffle(cands[:15])
-    return src_name, cands[:limit]
+    ][:limit]
+
+    # Параллельно догружаем год, рейтинг и страну прямо в Топ-5 (и сразу кэшируем карточки)
+    if cands:
+        with ThreadPoolExecutor(max_workers=len(cands)) as pool:
+            cands = list(pool.map(hydrate_kp, cands))
+
+    return src_name, cands
