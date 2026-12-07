@@ -311,13 +311,25 @@ def make_tmdb_item(m, cat, media):
     }
 
 
-def _fetch_trending(cat, flt):
-    media = _norm_media(cat, flt)
-    sel_g = {int(g) for g in (flt.get("genres") or []) if str(g).isdigit()}
-    country_key = flt.get("kp_country", "any")
-    country_iso = COUNTRY_ISO.get(country_key)
+def _can_use_global_trending(cat, media, flt):
+    """Глобальный /trending подходит только без узких фильтров (страна, темы, годы, статус)."""
+    if flt.get("kp_country", "any") != "any":
+        return False
+    if flt.get("themes"):
+        return False
+    if flt.get("era", "any") != "any":
+        return False
+    if media == "tv":
+        if flt.get("s_status", "any") != "any":
+            return False
+        if cat == "series" and flt.get("s_type") == "MINI_SERIES":
+            return False
+    return True
 
-    ck = f"tmdb_trend_v8:{media}"
+
+def _fetch_global_trending(cat, media, flt):
+    sel_g = {int(g) for g in (flt.get("genres") or []) if str(g).isdigit()}
+    ck = f"tmdb_trend_v9:{media}"
     raw_all = CACHE.get(ck)
     if raw_all is None:
         raw_all = []
@@ -339,7 +351,7 @@ def _fetch_trending(cat, flt):
         if raw_all:
             CACHE.set(ck, raw_all, ttl=3 * 3600)
 
-    cat_matched = []
+    filtered = []
     for m in raw_all:
         anim = _is_animation(m)
         if cat == "cartoon":
@@ -348,23 +360,14 @@ def _fetch_trending(cat, flt):
         else:
             if anim:
                 continue
-        cat_matched.append(m)
-
-    filtered = []
-    for m in cat_matched:
-        if sel_g and not (sel_g & set(m.get("genre_ids") or [])):
+        if sel_g and not (sel_g.issubset(set(m.get("genre_ids") or []))):
             continue
-        if country_iso and media == "tv":
-            if country_iso not in (m.get("origin_country") or []):
-                continue
         filtered.append(m)
 
-    chosen = filtered if len(filtered) >= 3 else cat_matched
-    if len(chosen) >= 3:
-        return [make_tmdb_item(m, cat, media) for m in chosen]
-
-    fallback_flt = dict(flt, kp_sort="new")
-    return fetch_tmdb_pool(cat, fallback_flt)
+    # Никогда не сбрасываем фильтры: если совпадений мало — отдаём пустоту, чтобы сработал discover
+    if len(filtered) >= 5:
+        return [make_tmdb_item(m, cat, media) for m in filtered]
+    return []
 
 
 def _query_discover(cat, media, params, max_pages=2, exclude_jp=False):
@@ -407,11 +410,15 @@ def fetch_tmdb_pool(cat, flt):
     if not TMDB_API_KEY:
         return []
 
-    sort_key = flt.get("kp_sort", "hits")
-    if sort_key == "trend":
-        return _fetch_trending(cat, flt)
-
     media = _norm_media(cat, flt)
+    sort_key = flt.get("kp_sort", "hits")
+
+    # Глобальный /trending используем только если нет узких фильтров; иначе идём в discover с popularity.desc
+    if sort_key == "trend" and _can_use_global_trending(cat, media, flt):
+        global_res = _fetch_global_trending(cat, media, flt)
+        if global_res:
+            return global_res
+
     genres = sorted(flt.get("genres") or [])
     themes = sorted(flt.get("themes") or [])
     country_key = flt.get("kp_country", "any")
@@ -420,7 +427,7 @@ def fetch_tmdb_pool(cat, flt):
     s_type = flt.get("s_type", "TV_SERIES")
     s_status = flt.get("s_status", "any")
 
-    ck = f"tmdb_v8:{cat}:{media}:{','.join(genres)}:{','.join(themes)}:{country_key}:{era}:{m_rel}:{s_type}:{s_status}:{sort_key}"
+    ck = f"tmdb_v9:{cat}:{media}:{','.join(genres)}:{','.join(themes)}:{country_key}:{era}:{m_rel}:{s_type}:{s_status}:{sort_key}"
     cached = CACHE.get(ck)
     if cached is not None:
         return cached
@@ -476,7 +483,11 @@ def fetch_tmdb_pool(cat, flt):
         params["with_origin_country"] = iso
 
     narrow = bool(kw_ids or iso or cat == "cartoon" or (cat == "series" and s_type == "MINI_SERIES"))
-    if sort_key == "top":
+    if sort_key == "trend":
+        params["sort_by"] = "popularity.desc"
+        params["vote_average.gte"] = 6.2
+        params["vote_count.gte"] = 15 if narrow else 40
+    elif sort_key == "top":
         params["sort_by"] = "vote_average.desc"
         params["vote_average.gte"] = 7.5 if cat == "cartoon" else (7.6 if is_m else 7.7)
         params["vote_count.gte"] = 100 if narrow else (450 if is_m else 200)
@@ -500,8 +511,8 @@ def fetch_tmdb_pool(cat, flt):
 
     if len(items) < 5:
         relaxed = dict(params)
-        relaxed["vote_count.gte"] = 12
-        relaxed["vote_average.gte"] = max(5.8, float(relaxed.get("vote_average.gte", 6.5)) - 0.8)
+        relaxed["vote_count.gte"] = 5 if narrow else 12
+        relaxed["vote_average.gte"] = max(5.5, float(relaxed.get("vote_average.gte", 6.5)) - 0.8)
         relaxed.pop("vote_count.lte", None)
         if len(kw_ids) > 1:
             relaxed["with_keywords"] = "|".join(kw_ids)
