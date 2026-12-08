@@ -484,4 +484,144 @@ def _resolve_tmdb_one(cand: Dict[str, str], cat: str) -> Optional[dict]:
             for idx, m in enumerate(filtered[:5]):
                 date_s = (m.get("release_date") if media == "movie" else m.get("first_air_date")) or ""
                 y = _parse_year(date_s)
-                year_ok = 1 if (target_year and y and
+                year_ok = 1 if (target_year and y and abs(y - target_year) <= 1) else 0
+                pop = float(m.get("popularity") or 0.0)
+                rank = (year_ok, pop if cat == "cartoon" else float(5 - idx))
+                if rank > best_rank:
+                    best_rank = rank
+                    best_m = m
+                    best_media = media
+
+        if best_m is not None:
+            break
+
+    if best_m and best_media:
+        return make_tmdb_item(best_m, cat, best_media)
+    return None
+
+
+def _resolve_kp_one(cand: Dict[str, str], cat: str) -> Optional[dict]:
+    if not KP_API_KEY:
+        return None
+
+    target_year = _parse_year(cand.get("year"))
+    query = cand.get("ru") or cand.get("en") or ""
+    if not query:
+        return None
+
+    res = _kp_get("/api/v2.1/films/search-by-keyword", params={"keyword": query, "page": 1}, timeout=8)
+    films = (res or {}).get("films") or []
+    if not films:
+        return None
+
+    if cat == "cartoon":
+        filtered = [f for f in films if "мультфильм" in _kp_genres_lower(f) and "аниме" not in _kp_genres_lower(f)]
+    else:
+        wanted = {"FILM"} if cat == "movie" else {"TV_SERIES", "MINI_SERIES"}
+        filtered = [
+            f for f in films
+            if f.get("type") in wanted and not (_kp_genres_lower(f) & {"мультфильм", "аниме"})
+        ]
+
+    pool = filtered or films
+    if target_year:
+        for f in pool[:5]:
+            y = _parse_year(f.get("year"))
+            if y and abs(y - target_year) <= 1:
+                return make_kp_item(f, cat)
+    return make_kp_item(pool[0], cat)
+
+
+def _resolve_cinema_one(cand: Dict[str, str], cat: str) -> Optional[dict]:
+    item = _resolve_tmdb_one(cand, cat)
+    if item:
+        return item
+    return _resolve_kp_one(cand, cat)
+
+
+def _query_anilist_one(search_q: str, target_year: Optional[int]) -> Optional[dict]:
+    try:
+        r = get_session().post(
+            ANILIST_URL,
+            json={"query": ANILIST_SEARCH_ITEM_QUERY, "variables": {"search": search_q}},
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            timeout=9,
+        )
+        if r.status_code != 200:
+            return None
+        media_list = (((r.json().get("data") or {}).get("Page") or {}).get("media")) or []
+        if not media_list:
+            return None
+        if target_year:
+            for m in media_list:
+                y = m.get("seasonYear")
+                if y and abs(int(y) - target_year) <= 1:
+                    return make_anilist_item(m)
+        return make_anilist_item(media_list[0])
+    except Exception as e:
+        log_error("AniListResolve", e)
+        return None
+
+
+def _resolve_anime_one(cand: Dict[str, str]) -> Optional[dict]:
+    target_year = _parse_year(cand.get("year"))
+    en = cand.get("en") or ""
+    ru = cand.get("ru") or ""
+
+    if en:
+        item = _query_anilist_one(en, target_year)
+        if item:
+            return item
+
+    if ru:
+        search_q = ru
+        if is_mostly_russian(ru):
+            resolved = None
+            if _shiki_allowed():
+                try:
+                    rs = get_session().get(
+                        f"{SHIKI_BASE}/api/animes",
+                        params={"search": ru, "limit": 1},
+                        headers=SHIKI_HEADERS,
+                        timeout=1.8,
+                    )
+                    if rs.status_code == 200 and rs.json():
+                        _shiki_ok()
+                        resolved = rs.json()[0].get("name")
+                except Exception as e:
+                    _shiki_fail(e)
+            search_q = resolved or translate_text(ru, "ru", "en", 120)
+        return _query_anilist_one(search_q, target_year)
+
+    return None
+
+
+def resolve_candidates(
+    candidates: List[Dict[str, str]],
+    category: str,
+    g_region: str = "ru",
+) -> List[dict]:
+    if not candidates:
+        return []
+
+    def _worker(cand: Dict[str, str]) -> Optional[dict]:
+        if category == "game":
+            return _resolve_steam_one(cand, region=g_region)
+        if category == "anime":
+            return _resolve_anime_one(cand)
+        return _resolve_cinema_one(cand, category)
+
+    with ThreadPoolExecutor(max_workers=min(5, len(candidates))) as pool:
+        raw_items = list(pool.map(_worker, candidates))
+
+    items = []
+    seen = set()
+    for it in raw_items:
+        if it and it["id"] not in seen:
+            seen.add(it["id"])
+            items.append(it)
+
+    if category == "anime" and items:
+        items = enrich_anime_batch(items)
+
+    return items
