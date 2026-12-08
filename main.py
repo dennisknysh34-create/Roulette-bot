@@ -53,6 +53,7 @@ from core import (
 from gigachat_search import (
     MODEL_NAME,
     _get_access_token,
+    _request_lock,
     guess_titles,
     has_gigachat_key,
     ping_gigachat,
@@ -732,27 +733,44 @@ def _ping(name, fn):
         return f"❌ <b>{name}:</b> сбой ({str(e)[:45]}, {ms} мс)"
 
 
-def _fetch_gigachat_balance():
+def _check_gigachat_status():
+    t0 = time.time()
     if not has_gigachat_key():
-        return None, "нет GIGACHAT_CREDENTIALS"
+        ms = int((time.time() - t0) * 1000)
+        return f"❌ <b>GigaChat:</b> нет GIGACHAT_CREDENTIALS ({ms} мс)", None, "нет GIGACHAT_CREDENTIALS"
+
     try:
-        token = _get_access_token()
-        r = get_session().get(
-            "https://api.giga.chat/v1/balance",
-            headers={"Accept": "application/json", "Authorization": f"Bearer {token}"},
-            timeout=5,
-            verify=False,
-        )
-        if r.status_code == 200:
-            bal = (r.json() or {}).get("balance")
-            if isinstance(bal, list) and bal:
-                return bal, None
-            return None, "пустой ответ"
-        if r.status_code in (401, 403):
-            return None, f"недоступно для текущего тарифа (HTTP {r.status_code})"
-        return None, f"HTTP {r.status_code}"
+        with _request_lock:
+            r = None
+            for attempt in range(2):
+                token = _get_access_token(force_refresh=(attempt == 1))
+                r = get_session().get(
+                    "https://api.giga.chat/v1/balance",
+                    headers={"Accept": "application/json", "Authorization": f"Bearer {token}"},
+                    timeout=5,
+                    verify=False,
+                )
+                if r.status_code == 401 and attempt == 0:
+                    continue
+                break
+
+            ms = int((time.time() - t0) * 1000)
+            if r.status_code == 200:
+                bal = (r.json() or {}).get("balance")
+                line = f"✅ <b>GigaChat:</b> HTTP 200 ({MODEL_NAME}) ({ms} мс)"
+                if isinstance(bal, list) and bal:
+                    return line, bal, None
+                return line, None, "пустой ответ"
+
+            if r.status_code == 403:
+                ok, info = ping_gigachat()
+                ms2 = int((time.time() - t0) * 1000)
+                return f"{'✅' if ok else '❌'} <b>GigaChat:</b> {info} ({ms2} мс)", None, "недоступно для тарифа (HTTP 403)"
+
+            return f"❌ <b>GigaChat:</b> HTTP {r.status_code} ({MODEL_NAME}) ({ms} мс)", None, f"HTTP {r.status_code}"
     except Exception as e:
-        return None, str(e)[:60]
+        ms = int((time.time() - t0) * 1000)
+        return f"❌ <b>GigaChat:</b> сбой ({str(e)[:45]}, {ms} мс)", None, str(e)[:60]
 
 
 def run_status_report():
@@ -788,18 +806,18 @@ def run_status_report():
         r = sess.get(f"{SHIKI_BASE}/api/animes/1", headers=SHIKI_HEADERS, timeout=2.5)
         return r.status_code == 200, f"HTTP {r.status_code} [{shiki_breaker_status()}]"
 
-    with ThreadPoolExecutor(max_workers=7) as pool:
+    with ThreadPoolExecutor(max_workers=6) as pool:
         futs = [
             pool.submit(_ping, "Steam", p_steam),
             pool.submit(_ping, "TMDB", p_tmdb),
             pool.submit(_ping, "Кинопоиск", p_kp),
             pool.submit(_ping, "AniList", p_anilist),
             pool.submit(_ping, "Shikimori", p_shiki),
-            pool.submit(_ping, "GigaChat", ping_gigachat),
         ]
-        f_bal = pool.submit(_fetch_gigachat_balance)
+        f_gc = pool.submit(_check_gigachat_status)
         checks = [f.result() for f in futs]
-        gc_bal, gc_bal_err = f_bal.result()
+        gc_line, gc_bal, gc_bal_err = f_gc.result()
+        checks.append(gc_line)
 
     c_used, c_max = CACHE.stats()
     errs = get_recent_errors(5)
