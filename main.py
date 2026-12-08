@@ -50,6 +50,15 @@ from core import (
     trim,
     unban_item,
 )
+from gigachat_search import (
+    MODEL_NAME,
+    _get_access_token,
+    guess_titles,
+    has_gigachat_key,
+    ping_gigachat,
+    resolve_candidates,
+    validate_query,
+)
 from kinopoisk import (
     fetch_kp_pool,
     find_similar_kp,
@@ -232,10 +241,13 @@ def kb_main():
         types.InlineKeyboardButton("🔎 Похожее", callback_data="sim_menu"),
     )
     kb.row(
+        types.InlineKeyboardButton("🧠 По описанию", callback_data="ai_menu"),
         types.InlineKeyboardButton("🎲 Полный рандом", callback_data="rnd"),
-        types.InlineKeyboardButton("⭐ Избранное", callback_data="favs:all:0"),
     )
-    kb.row(types.InlineKeyboardButton("🚫 Скрытые тайтлы", callback_data="bans:0"))
+    kb.row(
+        types.InlineKeyboardButton("⭐ Избранное", callback_data="favs:all:0"),
+        types.InlineKeyboardButton("🚫 Скрытые тайтлы", callback_data="bans:0"),
+    )
     return kb
 
 
@@ -720,6 +732,29 @@ def _ping(name, fn):
         return f"❌ <b>{name}:</b> сбой ({str(e)[:45]}, {ms} мс)"
 
 
+def _fetch_gigachat_balance():
+    if not has_gigachat_key():
+        return None, "нет GIGACHAT_CREDENTIALS"
+    try:
+        token = _get_access_token()
+        r = get_session().get(
+            "https://api.giga.chat/v1/balance",
+            headers={"Accept": "application/json", "Authorization": f"Bearer {token}"},
+            timeout=5,
+            verify=False,
+        )
+        if r.status_code == 200:
+            bal = (r.json() or {}).get("balance")
+            if isinstance(bal, list) and bal:
+                return bal, None
+            return None, "пустой ответ"
+        if r.status_code in (401, 403):
+            return None, f"недоступно для текущего тарифа (HTTP {r.status_code})"
+        return None, f"HTTP {r.status_code}"
+    except Exception as e:
+        return None, str(e)[:60]
+
+
 def run_status_report():
     sess = get_session()
 
@@ -753,15 +788,18 @@ def run_status_report():
         r = sess.get(f"{SHIKI_BASE}/api/animes/1", headers=SHIKI_HEADERS, timeout=2.5)
         return r.status_code == 200, f"HTTP {r.status_code} [{shiki_breaker_status()}]"
 
-    with ThreadPoolExecutor(max_workers=5) as pool:
+    with ThreadPoolExecutor(max_workers=7) as pool:
         futs = [
             pool.submit(_ping, "Steam", p_steam),
             pool.submit(_ping, "TMDB", p_tmdb),
             pool.submit(_ping, "Кинопоиск", p_kp),
             pool.submit(_ping, "AniList", p_anilist),
             pool.submit(_ping, "Shikimori", p_shiki),
+            pool.submit(_ping, "GigaChat", ping_gigachat),
         ]
+        f_bal = pool.submit(_fetch_gigachat_balance)
         checks = [f.result() for f in futs]
+        gc_bal, gc_bal_err = f_bal.result()
 
     c_used, c_max = CACHE.stats()
     errs = get_recent_errors(5)
@@ -772,6 +810,19 @@ def run_status_report():
         f"📦 <b>Кэш в RAM:</b> {c_used} / {c_max}",
         f"📊 <b>Квота Кинопоиска сегодня:</b> {kp_quota_get()} / 500",
     ]
+
+    if gc_bal:
+        lines.append(f"\n🧠 <b>Остаток токенов GigaChat</b> (модель: <code>{esc(MODEL_NAME)}</code>):")
+        for b in gc_bal:
+            u_name = b.get("usage") or "?"
+            val = b.get("value")
+            val_s = f"{int(val):,}".replace(",", " ") if isinstance(val, (int, float)) else str(val)
+            lines.append(f"• <code>{esc(u_name)}</code>: {val_s}")
+    elif has_gigachat_key():
+        lines.append(
+            f"\n🧠 <b>GigaChat:</b> модель <code>{esc(MODEL_NAME)}</code> • баланс по API: {esc(gc_bal_err or 'недоступно')}"
+        )
+
     if errs:
         lines.append("\n⚠️ <b>Последние ошибки:</b>")
         for e in errs:
@@ -785,7 +836,9 @@ def run_status_report():
 
 @bot.message_handler(commands=["start", "menu"])
 def cmd_start(msg):
-    get_state(msg.from_user.id)["await_sim"] = None
+    st = get_state(msg.from_user.id)
+    st["await_sim"] = None
+    st["await_ai"] = None
     bot.send_message(
         msg.chat.id,
         "🎲 <b>Вечерняя рулетка</b>\n\nВыбирай категорию, настраивай фильтры или ищи похожие тайтлы:",
@@ -816,6 +869,7 @@ def on_cb(call):
     data = call.data
     st = get_state(uid)
     st["await_sim"] = None
+    st["await_ai"] = None
 
     try:
         bot.answer_callback_query(call.id)
@@ -1068,6 +1122,45 @@ def on_cb(call):
         kb = types.InlineKeyboardMarkup()
         kb.row(types.InlineKeyboardButton("❌ Отмена", callback_data="menu"))
         safe_edit(chat_id, call.message, f"✍️ Напиши название в чат ({examples}):", kb)
+        return
+
+    # --- Поиск по описанию (GigaChat) ---
+    if data == "ai_menu":
+        if not has_gigachat_key():
+            bot.send_message(
+                chat_id,
+                "⚠️ Добавь <code>GIGACHAT_CREDENTIALS</code> в настройках Bothost → «Переменные» и перезапусти бота.",
+                reply_markup=kb_main(),
+            )
+            return
+        kb = types.InlineKeyboardMarkup()
+        kb.row(
+            types.InlineKeyboardButton("🎮 Игра", callback_data="ai_ask:game"),
+            types.InlineKeyboardButton("⛩ Аниме", callback_data="ai_ask:anime"),
+        )
+        kb.row(
+            types.InlineKeyboardButton("🎬 Фильм", callback_data="ai_ask:movie"),
+            types.InlineKeyboardButton("📺 Сериал", callback_data="ai_ask:series"),
+        )
+        kb.row(types.InlineKeyboardButton("🎨 Мультфильм", callback_data="ai_ask:cartoon"))
+        kb.row(types.InlineKeyboardButton("🏠 В меню", callback_data="menu"))
+        safe_edit(chat_id, call.message, "🧠 <b>Поиск по описанию</b>\n\nЧто именно вспоминаем?", kb)
+        return
+
+    if data.startswith("ai_ask:"):
+        cat = data.split(":", 1)[1]
+        if cat in ("movie", "series", "cartoon") and not TMDB_API_KEY and not KP_API_KEY:
+            bot.send_message(
+                chat_id,
+                "⚠️ Добавь <code>TMDB_API_KEY</code> или <code>KP_API_KEY</code> в настройках Bothost → «Переменные».",
+                reply_markup=kb_main(),
+            )
+            return
+        st["await_ai"] = cat
+        kb = types.InlineKeyboardMarkup()
+        kb.row(types.InlineKeyboardButton("❌ Отмена", callback_data="menu"))
+        safe_edit(chat_id, call.message, "✍️ Напиши в чат, что помнишь о сюжете, сценах или деталях:", kb)
+        return
 
 
 def find_similar_cinema_hybrid(query, cat, banned, limit=5):
@@ -1091,6 +1184,51 @@ def find_similar_cinema_hybrid(query, cat, banned, limit=5):
 def on_text(msg):
     uid = msg.from_user.id
     st = get_state(uid)
+
+    ai_cat = st.get("await_ai")
+    if ai_cat:
+        query = msg.text.strip()
+        st["await_ai"] = None
+
+        ok, val_err = validate_query(query)
+        if not ok:
+            kb = types.InlineKeyboardMarkup()
+            kb.row(
+                types.InlineKeyboardButton("🔁 Попробовать ещё", callback_data=f"ai_ask:{ai_cat}"),
+                types.InlineKeyboardButton("🏠 В меню", callback_data="menu"),
+            )
+            bot.send_message(msg.chat.id, val_err, reply_markup=kb)
+            return
+
+        wait = bot.send_message(msg.chat.id, "🧠 Ищу по описанию...")
+        candidates, err = guess_titles(query, ai_cat, uid)
+        items = []
+        if not err and candidates:
+            g_reg = load_user_filters(uid, "game").get("g_region", "ru") if ai_cat == "game" else "ru"
+            items = resolve_candidates(candidates, ai_cat, g_region=g_reg)
+
+        try:
+            bot.delete_message(msg.chat.id, wait.message_id)
+        except Exception:
+            pass
+
+        if err or not items:
+            kb = types.InlineKeyboardMarkup()
+            kb.row(
+                types.InlineKeyboardButton("🔁 Другой запрос", callback_data=f"ai_ask:{ai_cat}"),
+                types.InlineKeyboardButton("🏠 В меню", callback_data="menu"),
+            )
+            bot.send_message(
+                msg.chat.id,
+                err or "😔 Ничего не нашлось в базах. Попробуй описать иначе.",
+                reply_markup=kb,
+            )
+            return
+
+        st["cat"] = None
+        send_batch_list(msg.chat.id, uid, items, "🧠 <b>Вот что нашлось по описанию:</b>")
+        return
+
     sim_cat = st.get("await_sim")
     if not sim_cat:
         bot.send_message(msg.chat.id, "Нажми /start или выбери категорию кнопками ниже 👇", reply_markup=kb_main())
