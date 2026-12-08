@@ -38,7 +38,7 @@ OAUTH_URL = "https://ngw.devices.sberbank.ru:9443/api/v2/oauth"
 CHAT_URL = "https://api.giga.chat/v1/chat/completions"
 MODELS_URL = "https://api.giga.chat/v1/models"
 SCOPE = "GIGACHAT_API_PERS"
-MODEL_NAME = os.environ.get("GIGACHAT_MODEL", "GigaChat-2-Pro").strip() or "GigaChat-2-Pro"
+MODEL_NAME = os.environ.get("GIGACHAT_MODEL", "GigaChat-3-Ultra").strip() or "GigaChat-3-Ultra"
 
 MIN_LEN = 4
 MAX_LEN = 350
@@ -203,14 +203,21 @@ def _extract_json_list(raw_text: str) -> List[Dict[str, str]]:
     if not raw_text:
         return []
 
-    match = re.search(r"\[.*\]", raw_text, re.DOTALL)
-    if not match:
-        return []
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```[a-zA-Z]*\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned).strip()
 
+    parsed = None
     try:
-        parsed = json.loads(match.group(0))
+        parsed = json.loads(cleaned)
     except json.JSONDecodeError:
-        return []
+        match = re.search(r"\[.*\]", cleaned, re.DOTALL)
+        if match:
+            try:
+                parsed = json.loads(match.group(0))
+            except json.JSONDecodeError:
+                return []
 
     if not isinstance(parsed, list):
         return []
@@ -240,18 +247,22 @@ def _extract_json_list(raw_text: str) -> List[Dict[str, str]]:
 
 def _call_gigachat(category_label: str, description: str) -> List[Dict[str, str]]:
     system_prompt = (
-        f"Ты поисковый помощник по каталогу медиа. Пользователь описывает {category_label} по памяти. "
-        "Определи от 1 до 5 наиболее вероятных реально существующих вариантов, от самого точного к менее вероятному. "
-        "Не придумывай несуществующие названия. "
-        "Ответь СТРОГО валидным JSON-массивом без пояснений и без markdown-разметки:\n"
-        '[{"ru": "Название на русском", "en": "Original or English title", "year": "YYYY"}]\n'
-        "Если определить невозможно или запрос не относится к поиску, верни []."
+        f"Ты эксперт по каталогу медиа. Пользователь описывает {category_label} по обрывкам памяти "
+        "(сюжет, сцены, актёры, режиссёр, сеттинг, механики или детали). "
+        "Вспомни от 1 до 5 реально существующих вариантов, от наиболее точного к менее вероятным. "
+        "Обязательно учитывай конкретные якоря вроде имён актёров, персонажей или редких деталей. "
+        "Если не уверен на 100%, всё равно предложи самые вероятные реальные совпадения, "
+        "но не выдумывай несуществующие названия. "
+        "Ответь СТРОГО валидным JSON-массивом без пояснений вне JSON и без markdown-разметки:\n"
+        '[{"clue": "краткая связка фактов до 10 слов, почему это подходит", "ru": "Название на русском", "en": "Original or English title", "year": "YYYY"}]\n'
+        "Поле clue заполняй первым, чтобы проверить совпадение фактов до выбора названия. "
+        "Если запрос вообще не относится к поиску медиа, верни []."
     )
 
     payload = {
         "model": MODEL_NAME,
-        "temperature": 0.2,
-        "max_tokens": 350,
+        "temperature": 0.3,
+        "max_tokens": 600,
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": description},
@@ -375,7 +386,7 @@ def _resolve_steam_one(cand: Dict[str, str], region: str = "ru") -> Optional[dic
         for cc in regions:
             try:
                 r = sess.get(
-                    "https://store.steampowered.com/api/storesearch/",
+                    "[https://store.steampowered.com/api/storesearch/](https://store.steampowered.com/api/storesearch/)",
                     params={"term": q, "l": "russian", "cc": cc},
                     headers=HEADERS,
                     timeout=7,
@@ -437,7 +448,7 @@ def _resolve_steam_one(cand: Dict[str, str], region: str = "ru") -> Optional[dic
         "has_discount": has_discount,
         "short_meta": " • ".join(short_parts) or "Steam",
         "short_tags": "",
-        "url": f"https://store.steampowered.com/app/{appid}/",
+        "url": f"[https://store.steampowered.com/app/](https://store.steampowered.com/app/){appid}/",
         "url_label": "🎮 Открыть в Steam",
         "trailer_q": f"{title} gameplay trailer",
     }
@@ -473,144 +484,4 @@ def _resolve_tmdb_one(cand: Dict[str, str], cat: str) -> Optional[dict]:
             for idx, m in enumerate(filtered[:5]):
                 date_s = (m.get("release_date") if media == "movie" else m.get("first_air_date")) or ""
                 y = _parse_year(date_s)
-                year_ok = 1 if (target_year and y and abs(y - target_year) <= 1) else 0
-                pop = float(m.get("popularity") or 0.0)
-                rank = (year_ok, pop if cat == "cartoon" else float(5 - idx))
-                if rank > best_rank:
-                    best_rank = rank
-                    best_m = m
-                    best_media = media
-
-        if best_m is not None:
-            break
-
-    if best_m and best_media:
-        return make_tmdb_item(best_m, cat, best_media)
-    return None
-
-
-def _resolve_kp_one(cand: Dict[str, str], cat: str) -> Optional[dict]:
-    if not KP_API_KEY:
-        return None
-
-    target_year = _parse_year(cand.get("year"))
-    query = cand.get("ru") or cand.get("en") or ""
-    if not query:
-        return None
-
-    res = _kp_get("/api/v2.1/films/search-by-keyword", params={"keyword": query, "page": 1}, timeout=8)
-    films = (res or {}).get("films") or []
-    if not films:
-        return None
-
-    if cat == "cartoon":
-        filtered = [f for f in films if "мультфильм" in _kp_genres_lower(f) and "аниме" not in _kp_genres_lower(f)]
-    else:
-        wanted = {"FILM"} if cat == "movie" else {"TV_SERIES", "MINI_SERIES"}
-        filtered = [
-            f for f in films
-            if f.get("type") in wanted and not (_kp_genres_lower(f) & {"мультфильм", "аниме"})
-        ]
-
-    pool = filtered or films
-    if target_year:
-        for f in pool[:5]:
-            y = _parse_year(f.get("year"))
-            if y and abs(y - target_year) <= 1:
-                return make_kp_item(f, cat)
-    return make_kp_item(pool[0], cat)
-
-
-def _resolve_cinema_one(cand: Dict[str, str], cat: str) -> Optional[dict]:
-    item = _resolve_tmdb_one(cand, cat)
-    if item:
-        return item
-    return _resolve_kp_one(cand, cat)
-
-
-def _query_anilist_one(search_q: str, target_year: Optional[int]) -> Optional[dict]:
-    try:
-        r = get_session().post(
-            ANILIST_URL,
-            json={"query": ANILIST_SEARCH_ITEM_QUERY, "variables": {"search": search_q}},
-            headers={"Content-Type": "application/json", "Accept": "application/json"},
-            timeout=9,
-        )
-        if r.status_code != 200:
-            return None
-        media_list = (((r.json().get("data") or {}).get("Page") or {}).get("media")) or []
-        if not media_list:
-            return None
-        if target_year:
-            for m in media_list:
-                y = m.get("seasonYear")
-                if y and abs(int(y) - target_year) <= 1:
-                    return make_anilist_item(m)
-        return make_anilist_item(media_list[0])
-    except Exception as e:
-        log_error("AniListResolve", e)
-        return None
-
-
-def _resolve_anime_one(cand: Dict[str, str]) -> Optional[dict]:
-    target_year = _parse_year(cand.get("year"))
-    en = cand.get("en") or ""
-    ru = cand.get("ru") or ""
-
-    if en:
-        item = _query_anilist_one(en, target_year)
-        if item:
-            return item
-
-    if ru:
-        search_q = ru
-        if is_mostly_russian(ru):
-            resolved = None
-            if _shiki_allowed():
-                try:
-                    rs = get_session().get(
-                        f"{SHIKI_BASE}/api/animes",
-                        params={"search": ru, "limit": 1},
-                        headers=SHIKI_HEADERS,
-                        timeout=1.8,
-                    )
-                    if rs.status_code == 200 and rs.json():
-                        _shiki_ok()
-                        resolved = rs.json()[0].get("name")
-                except Exception as e:
-                    _shiki_fail(e)
-            search_q = resolved or translate_text(ru, "ru", "en", 120)
-        return _query_anilist_one(search_q, target_year)
-
-    return None
-
-
-def resolve_candidates(
-    candidates: List[Dict[str, str]],
-    category: str,
-    g_region: str = "ru",
-) -> List[dict]:
-    if not candidates:
-        return []
-
-    def _worker(cand: Dict[str, str]) -> Optional[dict]:
-        if category == "game":
-            return _resolve_steam_one(cand, region=g_region)
-        if category == "anime":
-            return _resolve_anime_one(cand)
-        return _resolve_cinema_one(cand, category)
-
-    with ThreadPoolExecutor(max_workers=min(5, len(candidates))) as pool:
-        raw_items = list(pool.map(_worker, candidates))
-
-    items = []
-    seen = set()
-    for it in raw_items:
-        if it and it["id"] not in seen:
-            seen.add(it["id"])
-            items.append(it)
-
-    if category == "anime" and items:
-        items = enrich_anime_batch(items)
-
-    return items
+                year_ok = 1 if (target_year and y and
