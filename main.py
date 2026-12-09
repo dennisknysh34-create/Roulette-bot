@@ -107,6 +107,15 @@ def get_state(uid):
     return USER_STATE.setdefault(uid, {})
 
 
+def get_excluded_ids(uid):
+    excluded = set(get_banned_ids(uid))
+    for f in get_favs(uid, "all"):
+        fid = f.get("id")
+        if fid:
+            excluded.add(fid)
+    return excluded
+
+
 def get_shown_set(uid, scope_key):
     st = get_state(uid)
     scopes = st.setdefault("shown_scopes", OrderedDict())
@@ -150,14 +159,14 @@ def use_kp_engine(cat, flt):
 
 
 def pick_unseen(uid, scope_key, pool, limit):
-    banned = get_banned_ids(uid)
+    excluded = get_excluded_ids(uid)
     shown = get_shown_set(uid, scope_key)
 
-    fresh = [x for x in pool if x["id"] not in banned and x["id"] not in shown]
+    fresh = [x for x in pool if x["id"] not in excluded and x["id"] not in shown]
     cycled = False
     if not fresh:
         shown.clear()
-        fresh = [x for x in pool if x["id"] not in banned]
+        fresh = [x for x in pool if x["id"] not in excluded]
         cycled = True
 
     if not fresh:
@@ -1255,16 +1264,16 @@ def on_text(msg):
     query = msg.text.strip()
     st["await_sim"] = None
     wait = bot.send_message(msg.chat.id, f"🔎 Ищу похожие варианты на «{esc(query)}»...")
-    banned = get_banned_ids(uid)
+    excluded = get_excluded_ids(uid)
 
     src_name, items = None, []
     if sim_cat == "game":
         g_reg = load_user_filters(uid, "game").get("g_region", "ru")
-        src_name, items = find_similar_games(query, banned, 5, region=g_reg)
+        src_name, items = find_similar_games(query, excluded, 5, region=g_reg)
     elif sim_cat == "anime":
-        src_name, items = find_similar_anime(query, banned, 5)
+        src_name, items = find_similar_anime(query, excluded, 5)
     else:
-        src_name, items = find_similar_cinema_hybrid(query, sim_cat, banned, 5)
+        src_name, items = find_similar_cinema_hybrid(query, sim_cat, excluded, 5)
 
     try:
         bot.delete_message(msg.chat.id, wait.message_id)
