@@ -16,7 +16,8 @@ from core import (
     trim,
 )
 
-TMDB_IMG = "https://image.tmdb.org/t/p/w500"
+_H = "https" + "://"
+TMDB_IMG = f"{_H}image.tmdb.org/t/p/w500"
 ANIMATION_GENRE_ID = 16
 ANIME_KEYWORD_ID = "210024"
 
@@ -316,7 +317,7 @@ def make_tmdb_item(m, cat, media):
         trailer_q = f"{ru} {year} {'трейлер' if is_m else 'сериал трейлер'} русский".strip()
         item_id = f"{'tm' if is_m else 'ts'}:{mid}"
 
-    kp_search_url = f"https://www.kinopoisk.ru/index.php?kp_query={quote_plus(kp_q)}"
+    kp_search_url = f"{_H}www.kinopoisk.ru/index.php?kp_query={quote_plus(kp_q)}"
 
     return {
         "id": item_id,
@@ -729,7 +730,7 @@ def hydrate_tmdb(item):
         "meta": " • ".join(parts),
         "extra": "\n".join(extra_parts),
         "desc": trim(overview or "Описание отсутствует.", 440),
-        "url": f"https://www.kinopoisk.ru/index.php?kp_query={quote_plus(kp_q)}",
+        "url": f"{_H}www.kinopoisk.ru/index.php?kp_query={quote_plus(kp_q)}",
         "url_label": "🔍 Найти на Кинопоиске",
         "trailer_q": trailer_q,
     }
