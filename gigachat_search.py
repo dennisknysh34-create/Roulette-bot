@@ -467,7 +467,7 @@ def _resolve_tmdb_one(cand: Dict[str, str], cat: str) -> Optional[dict]:
     medias = ("movie", "tv") if cat == "cartoon" else (("movie",) if cat == "movie" else ("tv",))
     best_m = None
     best_media = None
-    best_rank = (-1, -1.0)
+    best_rank = (-1, -1, -1.0)
 
     for q in queries:
         for media in medias:
@@ -485,14 +485,17 @@ def _resolve_tmdb_one(cand: Dict[str, str], cat: str) -> Optional[dict]:
                 date_s = (m.get("release_date") if media == "movie" else m.get("first_air_date")) or ""
                 y = _parse_year(date_s)
                 year_ok = 1 if (target_year and y and abs(y - target_year) <= 1) else 0
+                m_title = (m.get("title") if media == "movie" else m.get("name")) or ""
+                m_orig = (m.get("original_title") if media == "movie" else m.get("original_name")) or ""
+                t_score = max(_title_match_score(q, m_title), _title_match_score(q, m_orig))
                 pop = float(m.get("popularity") or 0.0)
-                rank = (year_ok, pop if cat == "cartoon" else float(5 - idx))
+                rank = (year_ok, t_score, pop if cat == "cartoon" else float(5 - idx))
                 if rank > best_rank:
                     best_rank = rank
                     best_m = m
                     best_media = media
 
-        if best_m is not None:
+        if best_m is not None and best_rank[1] >= 2 and (not target_year or best_rank[0] == 1):
             break
 
     if best_m and best_media:
@@ -505,31 +508,39 @@ def _resolve_kp_one(cand: Dict[str, str], cat: str) -> Optional[dict]:
         return None
 
     target_year = _parse_year(cand.get("year"))
-    query = cand.get("ru") or cand.get("en") or ""
-    if not query:
-        return None
+    queries = []
+    for q in (cand.get("ru"), cand.get("en")):
+        if q and q not in queries:
+            queries.append(q)
 
-    res = _kp_get("/api/v2.1/films/search-by-keyword", params={"keyword": query, "page": 1}, timeout=8)
-    films = (res or {}).get("films") or []
-    if not films:
-        return None
+    fallback = None
+    for query in queries:
+        res = _kp_get("/api/v2.1/films/search-by-keyword", params={"keyword": query, "page": 1}, timeout=8)
+        films = (res or {}).get("films") or []
+        if not films:
+            continue
 
-    if cat == "cartoon":
-        filtered = [f for f in films if "мультфильм" in _kp_genres_lower(f) and "аниме" not in _kp_genres_lower(f)]
-    else:
-        wanted = {"FILM"} if cat == "movie" else {"TV_SERIES", "MINI_SERIES"}
-        filtered = [
-            f for f in films
-            if f.get("type") in wanted and not (_kp_genres_lower(f) & {"мультфильм", "аниме"})
-        ]
+        if cat == "cartoon":
+            filtered = [f for f in films if "мультфильм" in _kp_genres_lower(f) and "аниме" not in _kp_genres_lower(f)]
+        else:
+            wanted = {"FILM"} if cat == "movie" else {"TV_SERIES", "MINI_SERIES"}
+            filtered = [
+                f for f in films
+                if f.get("type") in wanted and not (_kp_genres_lower(f) & {"мультфильм", "аниме"})
+            ]
 
-    pool = filtered or films
-    if target_year:
-        for f in pool[:5]:
-            y = _parse_year(f.get("year"))
-            if y and abs(y - target_year) <= 1:
-                return make_kp_item(f, cat)
-    return make_kp_item(pool[0], cat)
+        pool = filtered or films
+        if target_year:
+            for f in pool[:5]:
+                y = _parse_year(f.get("year"))
+                if y and abs(y - target_year) <= 1:
+                    return make_kp_item(f, cat)
+            if fallback is None:
+                fallback = make_kp_item(pool[0], cat)
+        else:
+            return make_kp_item(pool[0], cat)
+
+    return fallback
 
 
 def _resolve_cinema_one(cand: Dict[str, str], cat: str) -> Optional[dict]:
