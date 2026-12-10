@@ -335,13 +335,10 @@ def kb_main():
         types.InlineKeyboardButton("🎬 Фильмы", callback_data="cat:movie"),
         types.InlineKeyboardButton("📺 Сериалы", callback_data="cat:series"),
     )
+    kb.row(types.InlineKeyboardButton("🎨 Мультфильмы", callback_data="cat:cartoon"))
     kb.row(
-        types.InlineKeyboardButton("🎨 Мультфильмы", callback_data="cat:cartoon"),
         types.InlineKeyboardButton("🔎 Похожее", callback_data="sim_menu"),
-    )
-    kb.row(
         types.InlineKeyboardButton("🧠 По описанию", callback_data="ai_menu"),
-        types.InlineKeyboardButton("🎲 Полный рандом", callback_data="rnd"),
     )
     kb.row(
         types.InlineKeyboardButton("⭐ Избранное", callback_data="favs:all:0"),
@@ -518,7 +515,10 @@ def render_constructor(cat, flt):
         types.InlineKeyboardButton("🎯 Подобрать 1", callback_data="go:one"),
         types.InlineKeyboardButton("📋 Список (5 шт)", callback_data="go:list"),
     )
-    kb.row(types.InlineKeyboardButton("🏠 Главное меню", callback_data="menu"))
+    kb.row(
+        types.InlineKeyboardButton("🎲 Случайный", callback_data=f"rnd_cat:{cat}"),
+        types.InlineKeyboardButton("🏠 Главное меню", callback_data="menu"),
+    )
     return text, kb
 
 
@@ -676,6 +676,99 @@ def fetch_cinema_hybrid(cat, flt):
     return fetch_tmdb_pool(cat, flt)
 
 
+def _fetch_pool_for(cat, flt):
+    try:
+        if cat == "game":
+            return fetch_steam_search(
+                flt.get("tags") or [],
+                flt.get("g_region", "ru"),
+                flt["g_price"],
+                flt["g_mode"],
+                flt["g_sort"],
+            )
+        if cat in ("movie", "series", "cartoon"):
+            return fetch_cinema_hybrid(cat, flt)
+        return fetch_anime_pool(flt)
+    except Exception as e:
+        log_error("FetchPool", f"{cat} -> {e}")
+        return []
+
+
+def build_random_filters(uid, cat):
+    """Собирает случайный срез внутри категории без изменения сохранённых фильтров."""
+    flt = default_filters(cat)
+    if cat == "game":
+        saved_reg = load_user_filters(uid, "game").get("g_region", "ru")
+        flt["g_region"] = saved_reg
+        flt["tags"] = [random.choice(CURATED_STEAM_TAGS)[0]]
+        flt["g_sort"] = random.choice(["pop", "rev", "new"])
+    elif cat == "anime":
+        flt["tags"] = [random.choice(ANIME_GENRES)[0]]
+        flt["era"] = random.choice(["any", "y20s", "y10s", "y00s"])
+        flt["a_sort"] = random.choice(["pop", "top"])
+    elif cat == "cartoon":
+        flt["c_type"] = random.choice(["movie", "tv"])
+        flt["era"] = random.choice(["any", "y20s", "y10s", "y00s"])
+        flt["kp_sort"] = random.choice(["hits", "top", "gems"])
+    else:  # movie / series
+        flt["era"] = random.choice(["any", "y20s", "y10s", "y00s"] if cat == "movie" else ["any", "y20s", "y10s"])
+        flt["kp_sort"] = random.choice(["hits", "top", "gems"])
+        if TMDB_API_KEY:
+            media = "movie" if cat == "movie" else "tv"
+            g_list = get_tmdb_genres(media)
+            if g_list:
+                flt["genres"] = [random.choice(g_list)[0]]
+        elif KP_API_KEY:
+            g_list = get_kp_filters().get("genres") or []
+            if g_list:
+                flt["kp_genre"] = random.choice(g_list)[0]
+    return flt
+
+
+def execute_random_pick(chat_id, uid, cat):
+    st = get_state(uid)
+    if cat in ("movie", "series", "cartoon") and not TMDB_API_KEY and not KP_API_KEY:
+        bot.send_message(
+            chat_id,
+            "⚠️ Добавь <code>TMDB_API_KEY</code> или <code>KP_API_KEY</code> в настройках Bothost → «Переменные» и перезапусти бота.",
+            reply_markup=kb_main(),
+        )
+        return
+
+    wait = bot.send_message(chat_id, "🎲 Кручу рулетку...")
+    scope_key = f"rnd:{cat}"
+    flt = build_random_filters(uid, cat)
+    pool = _fetch_pool_for(cat, flt)
+    items, _ = pick_unseen(uid, scope_key, pool, 1)
+
+    if not items:
+        fb_flt = default_filters(cat)
+        if cat == "game":
+            fb_flt["g_region"] = load_user_filters(uid, "game").get("g_region", "ru")
+            fb_flt["tags"] = []
+        pool = _fetch_pool_for(cat, fb_flt)
+        items, _ = pick_unseen(uid, scope_key, pool, 1)
+
+    try:
+        bot.delete_message(chat_id, wait.message_id)
+    except Exception:
+        pass
+
+    if not items:
+        kb = types.InlineKeyboardMarkup()
+        kb.row(types.InlineKeyboardButton("⚙️ Фильтры", callback_data=f"cat:{cat}"))
+        kb.row(types.InlineKeyboardButton("🏠 В меню", callback_data="menu"))
+        bot.send_message(
+            chat_id,
+            "😔 Не удалось подобрать случайный вариант прямо сейчас. Попробуй ещё раз.",
+            reply_markup=kb,
+        )
+        return
+
+    st["batch"] = None
+    send_item_card(chat_id, uid, items[0])
+
+
 def execute_pick(chat_id, uid, mode="one"):
     st = get_state(uid)
     cat = st.get("cat")
@@ -693,23 +786,7 @@ def execute_pick(chat_id, uid, mode="one"):
         return
 
     wait = bot.send_message(chat_id, "🎲 Ищу лучшие варианты...")
-    pool = []
-    try:
-        if cat == "game":
-            pool = fetch_steam_search(
-                flt.get("tags") or [],
-                flt.get("g_region", "ru"),
-                flt["g_price"],
-                flt["g_mode"],
-                flt["g_sort"],
-            )
-        elif cat in ("movie", "series", "cartoon"):
-            pool = fetch_cinema_hybrid(cat, flt)
-        else:
-            pool = fetch_anime_pool(flt)
-    except Exception as e:
-        log_error("ExecutePick", f"{cat} -> {e}")
-        pool = []
+    pool = _fetch_pool_for(cat, flt)
 
     limit = 1 if mode == "one" else 5
     scope_key = filter_signature(cat, flt)
@@ -961,6 +1038,7 @@ def cmd_start(msg):
     st = get_state(msg.from_user.id)
     st["await_sim"] = None
     st["await_ai"] = None
+    st["rnd_mode"] = False
     bot.send_message(
         msg.chat.id,
         "🎲 <b>Вечерняя рулетка</b>\n\nВыбирай категорию, настраивай фильтры или ищи похожие тайтлы:",
@@ -996,6 +1074,7 @@ def _handle_cb(call):
         return
 
     if data == "menu":
+        st["rnd_mode"] = False
         safe_edit(chat_id, call.message, "🎲 <b>Вечерняя рулетка</b> — что подбираем?", kb_main())
         return
 
@@ -1034,23 +1113,27 @@ def _handle_cb(call):
         show_bans(chat_id, uid, 0, call.message)
         return
 
-    # --- Полный рандом ---
+    # --- Рандом внутри категории (и совместимость со старыми кнопками rnd) ---
+    if data.startswith("rnd_cat:"):
+        cat = data.split(":", 1)[1]
+        st["cat"] = cat
+        st["rnd_mode"] = True
+        execute_random_pick(chat_id, uid, cat)
+        return
+
     if data == "rnd":
         cats = ["game", "anime"] + (["movie", "series", "cartoon"] if (TMDB_API_KEY or KP_API_KEY) else [])
         cat = random.choice(cats)
-        flt = default_filters(cat)
-        if cat == "game":
-            saved_reg = load_user_filters(uid, "game").get("g_region", "ru")
-            flt = dict(flt, g_region=saved_reg, tags=[random.choice(CURATED_STEAM_TAGS)[0]])
         st["cat"] = cat
-        st["filters"] = flt
-        execute_pick(chat_id, uid, "one")
+        st["rnd_mode"] = True
+        execute_random_pick(chat_id, uid, cat)
         return
 
     # --- Конструктор фильтров ---
     if data.startswith("cat:"):
         cat = data.split(":", 1)[1]
         st["cat"] = cat
+        st["rnd_mode"] = False
         st["filters"] = load_user_filters(uid, cat)
         text, kb = render_constructor(cat, st["filters"])
         safe_edit(chat_id, call.message, text, kb)
@@ -1059,6 +1142,7 @@ def _handle_cb(call):
     if data.startswith("tags:"):
         _, cat, tab, page_s = data.split(":")
         page = int(page_s)
+        st["rnd_mode"] = False
         if st.get("cat") != cat or not st.get("filters"):
             st["cat"] = cat
             st["filters"] = load_user_filters(uid, cat)
@@ -1161,10 +1245,12 @@ def _handle_cb(call):
 
     # --- Запуск подбора и работа с карточкой ---
     if data == "go:one":
+        st["rnd_mode"] = False
         execute_pick(chat_id, uid, "one")
         return
 
     if data == "go:list":
+        st["rnd_mode"] = False
         execute_pick(chat_id, uid, "list")
         return
 
@@ -1191,7 +1277,10 @@ def _handle_cb(call):
         return
 
     if data == "roll":
-        execute_pick(chat_id, uid, "one")
+        if st.get("rnd_mode") and st.get("cat"):
+            execute_random_pick(chat_id, uid, st["cat"])
+        else:
+            execute_pick(chat_id, uid, "one")
         return
 
     if data == "ban" or data.startswith("ban:"):
@@ -1216,7 +1305,10 @@ def _handle_cb(call):
             return
 
         if st.get("cat"):
-            execute_pick(chat_id, uid, "one")
+            if st.get("rnd_mode"):
+                execute_random_pick(chat_id, uid, st["cat"])
+            else:
+                execute_pick(chat_id, uid, "one")
         elif st.get("batch"):
             send_batch_list(chat_id, uid, st["batch"], st.get("batch_header", "📋 <b>Оставшиеся варианты:</b>"))
         else:
@@ -1240,6 +1332,7 @@ def _handle_cb(call):
 
     # --- Поиск похожего ---
     if data == "sim_menu":
+        st["rnd_mode"] = False
         kb = types.InlineKeyboardMarkup()
         kb.row(
             types.InlineKeyboardButton("🎮 Похожая игра", callback_data="sim_ask:game"),
@@ -1271,6 +1364,7 @@ def _handle_cb(call):
 
     # --- Поиск по описанию (GigaChat) ---
     if data == "ai_menu":
+        st["rnd_mode"] = False
         if not has_gigachat_key():
             bot.send_message(
                 chat_id,
@@ -1383,6 +1477,7 @@ def on_text(msg):
             return
 
         st["cat"] = None
+        st["rnd_mode"] = False
         send_batch_list(msg.chat.id, uid, items, "🧠 <b>Вот что нашлось по описанию:</b>")
         return
 
@@ -1424,6 +1519,7 @@ def on_text(msg):
         return
 
     st["cat"] = None
+    st["rnd_mode"] = False
     send_batch_list(msg.chat.id, uid, items, f"🔎 <b>Похожее на «{esc(src_name or query)}»:</b>")
 
 
