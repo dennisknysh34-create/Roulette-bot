@@ -26,12 +26,12 @@ TMDB_THEMES = [
     ("time_travel", "⏳ Путешествия во времени", "time travel"),
     ("cyberpunk", "🌆 Киберпанк", "cyberpunk"),
     ("dystopia", "🏚 Антиутопия", "dystopia"),
-    ("postapoc", "☢️ Постапокалипсис", "post-apocalyptic"),
+    ("postapoc", "☢️ Постапокалипсис", "post-apocalyptic future"),
     ("survival", "🏕 Выживание", "survival"),
     ("serial_killer", "🔪 Серийный убийца", "serial killer"),
     ("murder", "🔍 Загадочное убийство", "murder mystery"),
     ("space", "🌌 Космос", "space"),
-    ("ai", "🤖 Искусственный интеллект", "artificial intelligence"),
+    ("ai", "🤖 Искусственный интеллект", "artificial intelligence (a.i.)"),
     ("zombie", "🧟 Зомби", "zombie"),
     ("revenge", "🔥 Месть", "revenge"),
     ("spy", "🕶 Шпионы", "spy"),
@@ -46,6 +46,19 @@ TMDB_THEMES = [
 ]
 
 TMDB_THEME_MAP = {code: (label, query) for code, label, query in TMDB_THEMES}
+
+# Точно подтверждённые ID ключевых слов в базе TMDB
+_VERIFIED_TMDB_KW_IDS = {
+    "ai": "310",
+    "postapoc": "4458",
+    "dystopia": "4565",
+    "survival": "10349",
+    "space": "9882",
+    "revenge": "9748",
+    "true_story": "9672",
+    "superhero": "9715",
+    "dark_com": "10123",
+}
 
 _TMDB_KW_RU = {
     "heist": "ограбление",
@@ -230,24 +243,37 @@ def tmdb_theme_name(code):
 
 
 def resolve_keyword_id(code):
+    verified = _VERIFIED_TMDB_KW_IDS.get(code)
+    if verified:
+        return verified
+
     entry = TMDB_THEME_MAP.get(code)
     if not entry:
         return None
     query = entry[1]
-    ck = f"tmdb_kw:{code}"
+    ck = f"tmdb_kw_v3:{code}"
     cached = CACHE.get(ck)
     if cached is not None:
         return cached or None
 
-    d = _tmdb_get("/search/keyword", {"query": query})
-    results = (d or {}).get("results") or []
+    q_low = query.lower()
+    fallback_id = None
     kid = None
-    for res in results:
-        if (res.get("name") or "").strip().lower() == query.lower():
-            kid = str(res["id"])
+    for page in (1, 2):
+        d = _tmdb_get("/search/keyword", {"query": query, "page": page})
+        results = (d or {}).get("results") or []
+        if not results:
             break
-    if not kid and results:
-        kid = str(results[0]["id"])
+        if fallback_id is None:
+            fallback_id = str(results[0]["id"])
+        for res in results:
+            if (res.get("name") or "").strip().lower() == q_low:
+                kid = str(res["id"])
+                break
+        if kid or page >= (d.get("total_pages") or 1):
+            break
+
+    kid = kid or fallback_id
     CACHE.set(ck, kid or "", ttl=24 * 3600)
     return kid
 
@@ -364,7 +390,6 @@ def _fetch_global_trending(cat, media, flt):
             continue
         filtered.append(m)
 
-    # Никогда не сбрасываем фильтры: если совпадений мало — отдаём пустоту, чтобы сработал discover
     if len(filtered) >= 5:
         return [make_tmdb_item(m, cat, media) for m in filtered]
     return []
@@ -413,7 +438,6 @@ def fetch_tmdb_pool(cat, flt):
     media = _norm_media(cat, flt)
     sort_key = flt.get("kp_sort", "hits")
 
-    # Глобальный /trending используем только если нет узких фильтров; иначе идём в discover с popularity.desc
     if sort_key == "trend" and _can_use_global_trending(cat, media, flt):
         global_res = _fetch_global_trending(cat, media, flt)
         if global_res:
@@ -427,7 +451,7 @@ def fetch_tmdb_pool(cat, flt):
     s_type = flt.get("s_type", "TV_SERIES")
     s_status = flt.get("s_status", "any")
 
-    ck = f"tmdb_v9:{cat}:{media}:{','.join(genres)}:{','.join(themes)}:{country_key}:{era}:{m_rel}:{s_type}:{s_status}:{sort_key}"
+    ck = f"tmdb_v10:{cat}:{media}:{','.join(genres)}:{','.join(themes)}:{country_key}:{era}:{m_rel}:{s_type}:{s_status}:{sort_key}"
     cached = CACHE.get(ck)
     if cached is not None:
         return cached
