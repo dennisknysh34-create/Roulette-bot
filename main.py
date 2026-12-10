@@ -33,6 +33,7 @@ from core import (
     ban_item,
     clear_bans,
     clear_favs,
+    default_filters,
     era_label,
     esc,
     filter_signature,
@@ -44,6 +45,7 @@ from core import (
     is_fav,
     kp_quota_get,
     load_user_filters,
+    log_error,
     remove_fav,
     save_user_filters,
     toggle_fav,
@@ -364,10 +366,10 @@ def render_constructor(cat, flt):
         text = (
             f"🎮 <b>Конструктор: Игры (Steam)</b>\n\n"
             f"• Теги: <b>{esc(t_lbl)}</b>\n"
-            f"• Регион: <b>{LABELS['g_region'][reg]}</b>\n"
-            f"• Цена: <b>{price_lbl}</b>\n"
-            f"• Режим: <b>{LABELS['g_mode'][flt['g_mode']]}</b>\n"
-            f"• Выборка: <b>{LABELS['g_sort'][flt['g_sort']]}</b>\n\n"
+            f"• Регион: <b>{esc(LABELS['g_region'][reg])}</b>\n"
+            f"• Цена: <b>{esc(price_lbl)}</b>\n"
+            f"• Режим: <b>{esc(LABELS['g_mode'][flt['g_mode']])}</b>\n"
+            f"• Выборка: <b>{esc(LABELS['g_sort'][flt['g_sort']])}</b>\n\n"
             f"<i>Фильтры сохраняются автоматически. Можно выбрать до 3 тегов:</i>"
         )
         kb.row(
@@ -387,10 +389,10 @@ def render_constructor(cat, flt):
         text = (
             f"⛩ <b>Конструктор: Аниме</b>\n\n"
             f"• Жанры/Темы: <b>{esc(t_lbl)}</b>\n"
-            f"• Формат: <b>{LABELS['a_kind'][flt['a_kind']]}</b>\n"
-            f"• Статус: <b>{LABELS['a_status'][flt['a_status']]}</b>\n"
-            f"• Годы: <b>{e_lbl}</b>\n"
-            f"• Выборка: <b>{LABELS['a_sort'][flt['a_sort']]}</b>\n\n"
+            f"• Формат: <b>{esc(LABELS['a_kind'][flt['a_kind']])}</b>\n"
+            f"• Статус: <b>{esc(LABELS['a_status'][flt['a_status']])}</b>\n"
+            f"• Годы: <b>{esc(e_lbl)}</b>\n"
+            f"• Выборка: <b>{esc(LABELS['a_sort'][flt['a_sort']])}</b>\n\n"
             f"<i>Можно сочетать жанры и темы (например, Фэнтези + Исэкай):</i>"
         )
         kb.row(
@@ -426,24 +428,27 @@ def render_constructor(cat, flt):
             t_lbl = ", ".join(tmdb_theme_name(t) for t in sel_t) if sel_t else "Нет"
 
             if cat == "movie":
-                extra_lines = f"\n• Релиз: <b>{LABELS['m_rel'][flt['m_rel']]}</b>"
+                extra_lines = f"\n• Релиз: <b>{esc(LABELS['m_rel'][flt['m_rel']])}</b>"
             elif cat == "series":
-                extra_lines = f"\n• Формат: <b>{LABELS['s_type'][flt['s_type']]}</b> • Статус: <b>{LABELS['s_status'][flt['s_status']]}</b>"
+                extra_lines = (
+                    f"\n• Формат: <b>{esc(LABELS['s_type'][flt['s_type']])}</b>"
+                    f" • Статус: <b>{esc(LABELS['s_status'][flt['s_status']])}</b>"
+                )
             else:
                 sub = (
-                    f"Релиз: <b>{LABELS['m_rel'][flt['m_rel']]}</b>"
+                    f"Релиз: <b>{esc(LABELS['m_rel'][flt['m_rel']])}</b>"
                     if flt["c_type"] == "movie"
-                    else f"Статус: <b>{LABELS['s_status'][flt['s_status']]}</b>"
+                    else f"Статус: <b>{esc(LABELS['s_status'][flt['s_status']])}</b>"
                 )
-                extra_lines = f"\n• Формат: <b>{LABELS['c_type'][flt['c_type']]}</b> • {sub}"
+                extra_lines = f"\n• Формат: <b>{esc(LABELS['c_type'][flt['c_type']])}</b> • {sub}"
 
             text = (
                 f"{head}\n\n"
                 f"• Жанры: <b>{esc(g_lbl)}</b>\n"
                 f"• Темы: <b>{esc(t_lbl)}</b>\n"
-                f"• Страна: <b>{LABELS['kp_country'][flt['kp_country']]}</b>\n"
-                f"• Годы: <b>{e_lbl}</b>{extra_lines}\n"
-                f"• Выборка: <b>{LABELS['kp_sort'][flt['kp_sort']]}</b>"
+                f"• Страна: <b>{esc(LABELS['kp_country'][flt['kp_country']])}</b>\n"
+                f"• Годы: <b>{esc(e_lbl)}</b>{extra_lines}\n"
+                f"• Выборка: <b>{esc(LABELS['kp_sort'][flt['kp_sort']])}</b>"
             )
             kb.row(
                 types.InlineKeyboardButton(f"📚 Жанры ({len(sel_g)}/2)", callback_data=f"tags:{cat}:genre:0"),
@@ -480,15 +485,15 @@ def render_constructor(cat, flt):
             g_lbl = kp_genre_name(flt.get("kp_genre"))
             extra_s = ""
             if cat == "series":
-                extra_s = f"\n• Формат: <b>{LABELS['s_type'][flt['s_type']]}</b>"
+                extra_s = f"\n• Формат: <b>{esc(LABELS['s_type'][flt['s_type']])}</b>"
             elif cat == "cartoon":
-                extra_s = f"\n• Формат: <b>{LABELS['c_type'][flt['c_type']]}</b>"
+                extra_s = f"\n• Формат: <b>{esc(LABELS['c_type'][flt['c_type']])}</b>"
             text = (
                 f"{head}\n\n"
                 + ("" if cat == "cartoon" else f"• Жанр: <b>{esc(g_lbl)}</b>\n")
-                + f"• Страна: <b>{LABELS['kp_country'][flt['kp_country']]}</b>\n"
-                f"• Годы: <b>{e_lbl}</b>{extra_s}\n"
-                f"• Выборка: <b>{LABELS['kp_sort'][flt['kp_sort']]}</b>"
+                + f"• Страна: <b>{esc(LABELS['kp_country'][flt['kp_country']])}</b>\n"
+                f"• Годы: <b>{esc(e_lbl)}</b>{extra_s}\n"
+                f"• Выборка: <b>{esc(LABELS['kp_sort'][flt['kp_sort']])}</b>"
             )
             if cat != "cartoon":
                 kb.row(types.InlineKeyboardButton(f"🏷 Жанр: {g_lbl}", callback_data=f"tags:{cat}:kp:0"))
@@ -702,7 +707,8 @@ def execute_pick(chat_id, uid, mode="one"):
             pool = fetch_cinema_hybrid(cat, flt)
         else:
             pool = fetch_anime_pool(flt)
-    except Exception:
+    except Exception as e:
+        log_error("ExecutePick", f"{cat} -> {e}")
         pool = []
 
     limit = 1 if mode == "one" else 5
@@ -825,10 +831,10 @@ def _ping(name, fn):
     try:
         ok, info = fn()
         ms = int((time.time() - t0) * 1000)
-        return f"{'✅' if ok else '❌'} <b>{name}:</b> {info} ({ms} мс)"
+        return f"{'✅' if ok else '❌'} <b>{esc(name)}:</b> {esc(info)} ({ms} мс)"
     except Exception as e:
         ms = int((time.time() - t0) * 1000)
-        return f"❌ <b>{name}:</b> сбой ({str(e)[:45]}, {ms} мс)"
+        return f"❌ <b>{esc(name)}:</b> сбой ({esc(str(e)[:45])}, {ms} мс)"
 
 
 def _check_gigachat_status():
@@ -855,7 +861,7 @@ def _check_gigachat_status():
             ms = int((time.time() - t0) * 1000)
             if r.status_code == 200:
                 bal = (r.json() or {}).get("balance")
-                line = f"✅ <b>GigaChat:</b> HTTP 200 ({MODEL_NAME}) ({ms} мс)"
+                line = f"✅ <b>GigaChat:</b> HTTP 200 ({esc(MODEL_NAME)}) ({ms} мс)"
                 if isinstance(bal, list) and bal:
                     return line, bal, None
                 return line, None, "пустой ответ"
@@ -863,12 +869,12 @@ def _check_gigachat_status():
             if r.status_code == 403:
                 ok, info = ping_gigachat()
                 ms2 = int((time.time() - t0) * 1000)
-                return f"{'✅' if ok else '❌'} <b>GigaChat:</b> {info} ({ms2} мс)", None, "недоступно для тарифа (HTTP 403)"
+                return f"{'✅' if ok else '❌'} <b>GigaChat:</b> {esc(info)} ({ms2} мс)", None, "недоступно для тарифа (HTTP 403)"
 
-            return f"❌ <b>GigaChat:</b> HTTP {r.status_code} ({MODEL_NAME}) ({ms} мс)", None, f"HTTP {r.status_code}"
+            return f"❌ <b>GigaChat:</b> HTTP {r.status_code} ({esc(MODEL_NAME)}) ({ms} мс)", None, f"HTTP {r.status_code}"
     except Exception as e:
         ms = int((time.time() - t0) * 1000)
-        return f"❌ <b>GigaChat:</b> сбой ({str(e)[:45]}, {ms} мс)", None, str(e)[:60]
+        return f"❌ <b>GigaChat:</b> сбой ({esc(str(e)[:45])}, {ms} мс)", None, str(e)[:60]
 
 
 def run_status_report():
@@ -978,19 +984,13 @@ def cmd_status(msg):
     bot.send_message(msg.chat.id, report)
 
 
-@bot.callback_query_handler(func=lambda c: True)
-def on_cb(call):
+def _handle_cb(call):
     uid = call.from_user.id
     chat_id = call.message.chat.id
     data = call.data
     st = get_state(uid)
     st["await_sim"] = None
     st["await_ai"] = None
-
-    try:
-        bot.answer_callback_query(call.id)
-    except Exception:
-        pass
 
     if data == "noop":
         return
@@ -1038,9 +1038,10 @@ def on_cb(call):
     if data == "rnd":
         cats = ["game", "anime"] + (["movie", "series", "cartoon"] if (TMDB_API_KEY or KP_API_KEY) else [])
         cat = random.choice(cats)
-        flt = load_user_filters(uid, cat)
+        flt = default_filters(cat)
         if cat == "game":
-            flt = dict(flt, tags=[random.choice(CURATED_STEAM_TAGS)[0]])
+            saved_reg = load_user_filters(uid, "game").get("g_region", "ru")
+            flt = dict(flt, g_region=saved_reg, tags=[random.choice(CURATED_STEAM_TAGS)[0]])
         st["cat"] = cat
         st["filters"] = flt
         execute_pick(chat_id, uid, "one")
@@ -1049,9 +1050,8 @@ def on_cb(call):
     # --- Конструктор фильтров ---
     if data.startswith("cat:"):
         cat = data.split(":", 1)[1]
-        if st.get("cat") != cat or not st.get("filters"):
-            st["cat"] = cat
-            st["filters"] = load_user_filters(uid, cat)
+        st["cat"] = cat
+        st["filters"] = load_user_filters(uid, cat)
         text, kb = render_constructor(cat, st["filters"])
         safe_edit(chat_id, call.message, text, kb)
         return
@@ -1059,8 +1059,9 @@ def on_cb(call):
     if data.startswith("tags:"):
         _, cat, tab, page_s = data.split(":")
         page = int(page_s)
-        st["cat"] = cat
-        st.setdefault("filters", load_user_filters(uid, cat))
+        if st.get("cat") != cat or not st.get("filters"):
+            st["cat"] = cat
+            st["filters"] = load_user_filters(uid, cat)
         st["tag_view"] = (cat, tab, page)
         text, kb = render_tag_picker(cat, tab, page, st["filters"])
         safe_edit(chat_id, call.message, text, kb)
@@ -1069,7 +1070,10 @@ def on_cb(call):
     if data.startswith("tg:"):
         tid = data.split(":", 1)[1]
         cat, tab, page = st.get("tag_view", (st.get("cat", "game"), "top", 0))
-        flt = st.setdefault("filters", load_user_filters(uid, cat))
+        if st.get("cat") != cat or not st.get("filters"):
+            st["cat"] = cat
+            st["filters"] = load_user_filters(uid, cat)
+        flt = st["filters"]
 
         if cat in ("game", "anime"):
             tags = flt.setdefault("tags", [])
@@ -1103,7 +1107,10 @@ def on_cb(call):
 
     if data == "tg_clr":
         cat, tab, page = st.get("tag_view", (st.get("cat", "game"), "top", 0))
-        flt = st.setdefault("filters", load_user_filters(uid, cat))
+        if st.get("cat") != cat or not st.get("filters"):
+            st["cat"] = cat
+            st["filters"] = load_user_filters(uid, cat)
+        flt = st["filters"]
         if cat in ("game", "anime"):
             flt["tags"] = []
         elif tab == "kp":
@@ -1119,8 +1126,15 @@ def on_cb(call):
 
     if data.startswith("cyc:"):
         field = data.split(":", 1)[1]
+        if field not in CYCLES:
+            return
         cat = st.get("cat", "game")
-        flt = st.setdefault("filters", load_user_filters(uid, cat))
+        flt = st.get("filters")
+        if not flt or field not in flt:
+            flt = load_user_filters(uid, cat)
+            st["filters"] = flt
+            if field not in flt:
+                return
         opts = list(CYCLES[field])
         if field == "kp_sort" and not TMDB_API_KEY and "trend" in opts:
             opts.remove("trend")
@@ -1294,6 +1308,18 @@ def on_cb(call):
         return
 
 
+@bot.callback_query_handler(func=lambda c: True)
+def on_cb(call):
+    try:
+        bot.answer_callback_query(call.id)
+    except Exception:
+        pass
+    try:
+        _handle_cb(call)
+    except Exception as e:
+        log_error("Callback", f"{call.data} -> {e}")
+
+
 def find_similar_cinema_hybrid(query, cat, banned, limit=5):
     if TMDB_API_KEY:
         src, media = search_tmdb_first(query, cat)
@@ -1328,7 +1354,7 @@ def on_text(msg):
                 types.InlineKeyboardButton("🔁 Попробовать ещё", callback_data=f"ai_ask:{ai_cat}"),
                 types.InlineKeyboardButton("🏠 В меню", callback_data="menu"),
             )
-            bot.send_message(msg.chat.id, val_err, reply_markup=kb)
+            bot.send_message(msg.chat.id, esc(val_err), reply_markup=kb)
             return
 
         wait = bot.send_message(msg.chat.id, "🧠 Ищу по описанию...")
@@ -1351,7 +1377,7 @@ def on_text(msg):
             )
             bot.send_message(
                 msg.chat.id,
-                err or "😔 Ничего не нашлось в базах. Попробуй описать иначе.",
+                esc(err) if err else "😔 Ничего не нашлось в базах. Попробуй описать иначе.",
                 reply_markup=kb,
             )
             return
