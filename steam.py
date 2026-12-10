@@ -165,7 +165,6 @@ def parse_steam_search_html(raw_html):
         if not price_str and review_pct is None:
             continue
 
-        # Подтягиваем первые 4 русских тега прямо из data-ds-tagids витрины Steam
         tag_names = []
         m_tags = re.search(r'data-ds-tagids="\[([\d,\s]+)\]"', chunk[:1400])
         if m_tags:
@@ -210,7 +209,7 @@ def parse_steam_search_html(raw_html):
 
 def fetch_steam_search(tags, g_region, g_price, g_mode, g_sort):
     tags_str = ",".join(sorted(tags)) if tags else ""
-    ck = f"steam_v8:{g_region}:{tags_str}:{g_price}:{g_mode}:{g_sort}"
+    ck = f"steam_v9:{g_region}:{tags_str}:{g_price}:{g_mode}:{g_sort}"
     cached = CACHE.get(ck)
     if cached is not None:
         return cached
@@ -237,6 +236,8 @@ def fetch_steam_search(tags, g_region, g_price, g_mode, g_sort):
         params["category3"] = 2
     elif g_mode == "coop":
         params["category3"] = 9
+    elif g_mode == "multi":
+        params["category3"] = 1
 
     if g_sort == "new":
         params["sort_by"] = "Released_DESC"
