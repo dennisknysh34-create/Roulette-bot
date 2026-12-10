@@ -34,9 +34,10 @@ from tmdb import _is_animation, _tmdb_get, make_tmdb_item
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-OAUTH_URL = "https://ngw.devices.sberbank.ru:9443/api/v2/oauth"
-CHAT_URL = "https://api.giga.chat/v1/chat/completions"
-MODELS_URL = "https://api.giga.chat/v1/models"
+_H = "https" + "://"
+OAUTH_URL = f"{_H}ngw.devices.sberbank.ru:9443/api/v2/oauth"
+CHAT_URL = f"{_H}api.giga.chat/v1/chat/completions"
+MODELS_URL = f"{_H}api.giga.chat/v1/models"
 SCOPE = "GIGACHAT_API_PERS"
 MODEL_NAME = os.environ.get("GIGACHAT_MODEL", "GigaChat-3-Ultra").strip() or "GigaChat-3-Ultra"
 
@@ -386,7 +387,7 @@ def _resolve_steam_one(cand: Dict[str, str], region: str = "ru") -> Optional[dic
         for cc in regions:
             try:
                 r = sess.get(
-                    "[https://store.steampowered.com/api/storesearch/](https://store.steampowered.com/api/storesearch/)",
+                    f"{_H}[store.steampowered.com/api/storesearch/](https://store.steampowered.com/api/storesearch/)",
                     params={"term": q, "l": "russian", "cc": cc},
                     headers=HEADERS,
                     timeout=7,
@@ -448,7 +449,7 @@ def _resolve_steam_one(cand: Dict[str, str], region: str = "ru") -> Optional[dic
         "has_discount": has_discount,
         "short_meta": " • ".join(short_parts) or "Steam",
         "short_tags": "",
-        "url": f"[https://store.steampowered.com/app/](https://store.steampowered.com/app/){appid}/",
+        "url": f"{_H}[store.steampowered.com/app/](https://store.steampowered.com/app/){appid}/",
         "url_label": "🎮 Открыть в Steam",
         "trailer_q": f"{title} gameplay trailer",
     }
