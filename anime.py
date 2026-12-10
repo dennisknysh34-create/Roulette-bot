@@ -18,6 +18,8 @@ from core import (
     trim,
 )
 
+_H = "https" + "://"
+
 ANIME_GENRES = [
     ("g:Action", "⚡ Экшен"),
     ("g:Fantasy", "🧙 Фэнтези"),
@@ -387,7 +389,7 @@ def make_anilist_item(a):
         "tags_en": tags_en,
         "raw_desc": a.get("description") or "",
         "image": (a.get("coverImage") or {}).get("large"),
-        "url": a.get("siteUrl") or f"https://anilist.co/anime/{a['id']}",
+        "url": a.get("siteUrl") or f"{_H}anilist.co/anime/{a['id']}",
         "url_label": "⛩ Открыть на AniList",
         "trailer_q": f"{base} anime trailer",
     }
