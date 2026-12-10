@@ -42,8 +42,8 @@ ANIME_GENRES = [
 ANIME_THEMES = [
     ("t:Isekai", "🌀 Исэкай"),
     ("t:Reincarnation", "♻️ Перерождение"),
-    ("t:Harem", "💘 Гарем"),
-    ("t:Reverse Harem", "💐 Обратный гарем"),
+    ("t:Female Harem", "💘 Гарем"),
+    ("t:Male Harem", "💐 Обратный гарем"),
     ("t:Seinen", "🩸 Сэйнэн"),
     ("t:Shounen", "🔥 Сёнен"),
     ("t:Shoujo", "🌸 Сёдзё"),
@@ -78,6 +78,11 @@ ANIME_THEMES = [
 
 ANIME_TAG_MAP = dict(ANIME_GENRES + ANIME_THEMES)
 
+_LEGACY_ANIME_TAGS = {
+    "t:Harem": "t:Female Harem",
+    "t:Reverse Harem": "t:Male Harem",
+}
+
 
 def _plain_label(lbl):
     parts = lbl.split(" ", 1)
@@ -87,6 +92,8 @@ def _plain_label(lbl):
 _ANIME_GENRE_RU = {k[2:]: _plain_label(v) for k, v in ANIME_GENRES}
 _ANIME_THEME_RU = {k[2:]: _plain_label(v) for k, v in ANIME_THEMES}
 _ANIME_THEME_RU.update({
+    "Harem": "Гарем",
+    "Reverse Harem": "Обратный гарем",
     "Swordplay": "Мечи",
     "Revenge": "Месть",
     "Conspiracy": "Заговор",
@@ -288,6 +295,7 @@ def fetch_shiki_brief(mal_id):
 
 
 def anime_tag_name(code):
+    code = _LEGACY_ANIME_TAGS.get(code, code)
     return ANIME_TAG_MAP.get(code, code)
 
 
@@ -446,13 +454,13 @@ def _query_anilist(vars_dict):
 
 
 def fetch_anime_pool(flt):
-    sel = sorted(flt.get("tags") or [])
+    sel = sorted({_LEGACY_ANIME_TAGS.get(t, t) for t in (flt.get("tags") or [])})
     a_kind = flt.get("a_kind", "any")
     a_status = flt.get("a_status", "any")
     era = flt.get("era", "any")
     a_sort = flt.get("a_sort", "pop")
 
-    ck = f"anilist_v8:{','.join(sel)}:{a_kind}:{a_status}:{era}:{a_sort}"
+    ck = f"anilist_v9:{','.join(sel)}:{a_kind}:{a_status}:{era}:{a_sort}"
     cached = CACHE.get(ck)
     if cached is not None:
         return cached
@@ -475,7 +483,7 @@ def fetch_anime_pool(flt):
     vars_dict = {
         "sort": sort_val,
         "minScore": min_score,
-        "startLesser": y_to * 10000 + 1231,
+        "startLesser": (y_to + 1) * 10000 + 101,
     }
     if era != "any" or a_sort == "new":
         vars_dict["startGreater"] = (y_from - 1) * 10000 + 1231
@@ -530,7 +538,6 @@ def _resolve_anime_themes_ru(tags_en, shiki_genres, genres_ru):
         if len(themes) >= 6:
             break
 
-    # Докидываем темы из Shikimori (если они не дублируют жанры)
     for sg in shiki_genres or []:
         if sg.lower() not in seen:
             seen.add(sg.lower())
