@@ -101,10 +101,86 @@ FAV_TABS = [
 ]
 
 
-# ---------- Состояние сессии и гибридный выбор движка ----------
+# ---------- Состояние сессии, кэш карточек и гибридный выбор движка ----------
 
 def get_state(uid):
     return USER_STATE.setdefault(uid, {})
+
+
+def remember_card_item(uid, item):
+    st = get_state(uid)
+    cache = st.setdefault("card_items", OrderedDict())
+    iid = item["id"]
+    cache[iid] = item
+    cache.move_to_end(iid)
+    while len(cache) > 50:
+        cache.popitem(last=False)
+
+
+def _infer_cat_from_id(item_id):
+    if item_id.startswith("game:"):
+        return "game"
+    if item_id.startswith("anime:"):
+        return "anime"
+    if item_id.startswith(("tcm:", "tct:")):
+        return "cartoon"
+    if item_id.startswith(("series:", "ts:")):
+        return "series"
+    return "movie"
+
+
+def resolve_card_item(uid, item_id, msg=None):
+    st = get_state(uid)
+    if item_id:
+        cached = (st.get("card_items") or {}).get(item_id)
+        if cached:
+            return cached
+        last = st.get("last_item")
+        if last and last.get("id") == item_id:
+            return last
+        title = item_id
+        url = ""
+        if msg:
+            raw = (msg.caption or msg.text or "").strip()
+            if raw:
+                title = raw.splitlines()[0].strip() or item_id
+            rm = getattr(msg, "reply_markup", None)
+            if rm and getattr(rm, "keyboard", None):
+                for row in rm.keyboard:
+                    for btn in row:
+                        b_url = getattr(btn, "url", None) or ""
+                        if b_url and "youtube.com" not in b_url:
+                            url = b_url
+                            break
+                    if url:
+                        break
+        return {
+            "id": item_id,
+            "cat": _infer_cat_from_id(item_id),
+            "title": title,
+            "url": url,
+        }
+    return st.get("last_item")
+
+
+def _update_card_button_label(msg, target_cb, new_text, new_cb=None):
+    rm = getattr(msg, "reply_markup", None)
+    if not rm or not getattr(rm, "keyboard", None):
+        return None
+    new_kb = types.InlineKeyboardMarkup()
+    changed = False
+    for row in rm.keyboard:
+        new_row = []
+        for btn in row:
+            if btn.callback_data == target_cb:
+                new_row.append(types.InlineKeyboardButton(new_text, callback_data=new_cb or target_cb))
+                changed = True
+            elif btn.url:
+                new_row.append(types.InlineKeyboardButton(btn.text, url=btn.url))
+            else:
+                new_row.append(types.InlineKeyboardButton(btn.text, callback_data=btn.callback_data or "noop"))
+        new_kb.row(*new_row)
+    return new_kb if changed else None
 
 
 def get_excluded_ids(uid):
@@ -155,6 +231,15 @@ def use_kp_engine(cat, flt):
             return False
         if flt.get("c_type") == "tv" and flt.get("s_status", "any") != "any":
             return False
+    else:
+        genres = flt.get("genres") or []
+        if len(genres) > 1:
+            return False
+        if len(genres) == 1:
+            media = tmdb_media_for(cat, flt)
+            t_name = tmdb_genre_name(media, genres[0])
+            if not kp_genre_id_by_name(t_name):
+                return False
     return True
 
 
@@ -500,21 +585,22 @@ def render_tag_picker(cat, tab, page, flt):
 
 
 def kb_card(item, fav_flag, has_batch=False, has_cat=True):
+    iid = item["id"]
     kb = types.InlineKeyboardMarkup()
     row1 = []
     if has_cat:
         row1.append(types.InlineKeyboardButton("🔄 Ещё вариант", callback_data="roll"))
-    row1.append(types.InlineKeyboardButton("⭐ Убрать" if fav_flag else "⭐ В избранное", callback_data="fav_t"))
+    row1.append(types.InlineKeyboardButton("⭐ Убрать" if fav_flag else "⭐ В избранное", callback_data=f"fav_t:{iid}"))
     kb.row(*row1)
 
-    row2 = [types.InlineKeyboardButton("🚫 Скрыть навсегда", callback_data="ban")]
+    row2 = [types.InlineKeyboardButton("🚫 Скрыть навсегда", callback_data=f"ban:{iid}")]
     if has_batch:
         row2.append(types.InlineKeyboardButton("📋 Назад к списку", callback_data="show_batch"))
     else:
         row2.append(types.InlineKeyboardButton("⚙️ Фильтры", callback_data=f"cat:{item['cat']}"))
     kb.row(*row2)
 
-    yt_url = f"https://www.youtube.com/results?search_query={quote_plus(item['trailer_q'])}"
+    yt_url = f"[https://www.youtube.com/results?search_query=](https://www.youtube.com/results?search_query=){quote_plus(item['trailer_q'])}"
     kb.row(
         types.InlineKeyboardButton("▶️ Трейлер", url=yt_url),
         types.InlineKeyboardButton(item["url_label"], url=item["url"]),
@@ -529,6 +615,7 @@ def send_item_card(chat_id, uid, item):
     item = hydrate_item(item)
     st = get_state(uid)
     st["last_item"] = item
+    remember_card_item(uid, item)
     fav_flag = is_fav(uid, item["id"])
     caption = build_card_caption(item)
     markup = kb_card(item, fav_flag, bool(st.get("batch")), bool(st.get("cat")))
@@ -754,7 +841,7 @@ def _check_gigachat_status():
             for attempt in range(2):
                 token = _get_access_token(force_refresh=(attempt == 1))
                 r = get_session().get(
-                    "https://api.giga.chat/v1/balance",
+                    "[https://api.giga.chat/v1/balance](https://api.giga.chat/v1/balance)",
                     headers={"Accept": "application/json", "Authorization": f"Bearer {token}"},
                     timeout=5,
                     verify=False,
@@ -786,7 +873,7 @@ def run_status_report():
     sess = get_session()
 
     def p_steam():
-        r = sess.get("https://store.steampowered.com/api/appdetails", params={"appids": "730", "cc": "ru"}, headers=HEADERS, timeout=4)
+        r = sess.get("[https://store.steampowered.com/api/appdetails](https://store.steampowered.com/api/appdetails)", params={"appids": "730", "cc": "ru"}, headers=HEADERS, timeout=4)
         return r.status_code == 200, f"HTTP {r.status_code}"
 
     def p_tmdb():
@@ -1091,12 +1178,27 @@ def on_cb(call):
         execute_pick(chat_id, uid, "one")
         return
 
-    if data == "ban":
-        item = st.get("last_item")
+    if data == "ban" or data.startswith("ban:"):
+        item_id = data.split(":", 1)[1] if ":" in data else None
+        item = resolve_card_item(uid, item_id, call.message)
+        last = st.get("last_item")
+        is_current = (not item_id) or (last and last.get("id") == item_id)
+
         if item:
             ban_item(uid, item)
             if st.get("batch"):
                 st["batch"] = [x for x in st["batch"] if x["id"] != item["id"]]
+
+        upd_kb = _update_card_button_label(call.message, data, "🚫 Скрыто", new_cb="noop")
+        if upd_kb:
+            try:
+                bot.edit_message_reply_markup(chat_id, call.message.message_id, reply_markup=upd_kb)
+            except Exception:
+                pass
+
+        if not is_current:
+            return
+
         if st.get("cat"):
             execute_pick(chat_id, uid, "one")
         elif st.get("batch"):
@@ -1105,19 +1207,19 @@ def on_cb(call):
             bot.send_message(chat_id, "🚫 Скрыто. Выбери категорию:", reply_markup=kb_main())
         return
 
-    if data == "fav_t":
-        item = st.get("last_item")
+    if data == "fav_t" or data.startswith("fav_t:"):
+        item_id = data.split(":", 1)[1] if ":" in data else None
+        item = resolve_card_item(uid, item_id, call.message)
         if not item:
             return
         now_fav = toggle_fav(uid, item)
-        try:
-            bot.edit_message_reply_markup(
-                chat_id,
-                call.message.message_id,
-                reply_markup=kb_card(item, now_fav, bool(st.get("batch")), bool(st.get("cat"))),
-            )
-        except Exception:
-            pass
+        new_lbl = "⭐ Убрать" if now_fav else "⭐ В избранное"
+        upd_kb = _update_card_button_label(call.message, data, new_lbl)
+        if upd_kb:
+            try:
+                bot.edit_message_reply_markup(chat_id, call.message.message_id, reply_markup=upd_kb)
+            except Exception:
+                pass
         return
 
     # --- Поиск похожего ---
