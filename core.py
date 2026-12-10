@@ -420,7 +420,12 @@ LABELS = {
         "u500": "💵 До 500 ₽",
         "u1500": "💵 До 1500 ₽",
     },
-    "g_mode": {"any": "Любой режим", "solo": "👤 Одиночная", "coop": "👥 Кооп / Онлайн"},
+    "g_mode": {
+        "any": "Любой режим",
+        "solo": "👤 Одиночная",
+        "coop": "👥 Кооператив",
+        "multi": "🌐 Онлайн / Мультиплеер",
+    },
     "g_sort": {"pop": "🔥 Актуальные", "new": "🆕 Новинки", "rev": "⭐ Лучшие отзывы"},
     "era": {k: era_label(k) for k in ("any", "fresh", "y20s", "y10s", "y00s", "classic")},
     "kp_sort": {
@@ -451,7 +456,7 @@ LABELS = {
 CYCLES = {
     "g_region": ["ru", "kz"],
     "g_price": ["any", "sale", "u500", "u1500", "paid", "free"],
-    "g_mode": ["any", "solo", "coop"],
+    "g_mode": ["any", "solo", "coop", "multi"],
     "g_sort": ["pop", "new", "rev"],
     "era": ["any", "fresh", "y20s", "y10s", "y00s", "classic"],
     "kp_sort": ["hits", "trend", "top", "new", "gems"],
@@ -463,6 +468,11 @@ CYCLES = {
     "a_kind": ["any", "tv", "movie", "ova"],
     "a_status": ["any", "released", "ongoing"],
     "a_sort": ["pop", "top", "new"],
+}
+
+_ANIME_TAG_MIGRATION = {
+    "t:Harem": "t:Female Harem",
+    "t:Reverse Harem": "t:Male Harem",
 }
 
 
@@ -516,7 +526,16 @@ def load_user_filters(uid, cat):
                 if k in CYCLES and v not in CYCLES[k]:
                     continue
                 if k in ("tags", "genres", "themes"):
-                    base[k] = list(v) if isinstance(v, list) else base[k]
+                    if isinstance(v, list):
+                        if cat == "anime" and k == "tags":
+                            migrated = []
+                            for t in v:
+                                nt = _ANIME_TAG_MIGRATION.get(t, t)
+                                if nt not in migrated:
+                                    migrated.append(nt)
+                            base[k] = migrated
+                        else:
+                            base[k] = list(v)
                 else:
                     base[k] = v
     return base
