@@ -87,6 +87,8 @@ from tmdb import (
     tmdb_theme_name,
 )
 
+_H = "https" + "://"
+
 bot = telebot.TeleBot(TOKEN, parse_mode="HTML")
 USER_STATE = {}
 
@@ -600,7 +602,7 @@ def kb_card(item, fav_flag, has_batch=False, has_cat=True):
         row2.append(types.InlineKeyboardButton("⚙️ Фильтры", callback_data=f"cat:{item['cat']}"))
     kb.row(*row2)
 
-    yt_url = f"[https://www.youtube.com/results?search_query=](https://www.youtube.com/results?search_query=){quote_plus(item['trailer_q'])}"
+    yt_url = f"{_H}www.youtube.com/results?search_query={quote_plus(item['trailer_q'])}"
     kb.row(
         types.InlineKeyboardButton("▶️ Трейлер", url=yt_url),
         types.InlineKeyboardButton(item["url_label"], url=item["url"]),
@@ -841,7 +843,7 @@ def _check_gigachat_status():
             for attempt in range(2):
                 token = _get_access_token(force_refresh=(attempt == 1))
                 r = get_session().get(
-                    "[https://api.giga.chat/v1/balance](https://api.giga.chat/v1/balance)",
+                    f"{_H}api.giga.chat/v1/balance",
                     headers={"Accept": "application/json", "Authorization": f"Bearer {token}"},
                     timeout=5,
                     verify=False,
@@ -873,7 +875,7 @@ def run_status_report():
     sess = get_session()
 
     def p_steam():
-        r = sess.get("[https://store.steampowered.com/api/appdetails](https://store.steampowered.com/api/appdetails)", params={"appids": "730", "cc": "ru"}, headers=HEADERS, timeout=4)
+        r = sess.get(f"{_H}store.steampowered.com/api/appdetails", params={"appids": "730", "cc": "ru"}, headers=HEADERS, timeout=4)
         return r.status_code == 200, f"HTTP {r.status_code}"
 
     def p_tmdb():
