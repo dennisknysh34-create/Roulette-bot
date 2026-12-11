@@ -218,7 +218,19 @@ def _extract_json_list(raw_text: str) -> List[Dict[str, str]]:
             try:
                 parsed = json.loads(match.group(0))
             except json.JSONDecodeError:
-                return []
+                parsed = None
+
+    if parsed is None:
+        salvaged = []
+        for raw_obj in re.findall(r"\{[^{}]*\}", cleaned):
+            try:
+                obj = json.loads(raw_obj)
+                if isinstance(obj, dict):
+                    salvaged.append(obj)
+            except json.JSONDecodeError:
+                continue
+        if salvaged:
+            parsed = salvaged
 
     if not isinstance(parsed, list):
         return []
@@ -246,24 +258,29 @@ def _extract_json_list(raw_text: str) -> List[Dict[str, str]]:
     return results
 
 
-def _call_gigachat(category_label: str, description: str) -> List[Dict[str, str]]:
+def _call_gigachat(category_label: str, description: str) -> Tuple[List[Dict[str, str]], bool]:
     system_prompt = (
-        f"Ты эксперт по каталогу медиа. Пользователь описывает {category_label} по обрывкам памяти "
-        "(сюжет, сцены, актёры, режиссёр, сеттинг, механики или детали). "
-        "Вспомни от 1 до 5 реально существующих вариантов, от наиболее точного к менее вероятным. "
-        "Обязательно учитывай конкретные якоря вроде имён актёров, персонажей или редких деталей. "
-        "Если не уверен на 100%, всё равно предложи самые вероятные реальные совпадения, "
-        "но не выдумывай несуществующие названия. "
+        f"Ты эксперт по каталогу медиа. Пользователь ищет {category_label} по текстовому запросу. "
+        "Запрос может быть сформулирован в любом из трёх форматов:\n"
+        "1) Поиск конкретного произведения по обрывкам памяти (сюжет, сцены, актёры, режиссёр, сеттинг, детали).\n"
+        "2) Подбор по пожеланиям, атмосфере или аналогу («хочу про...», «похожий на...»).\n"
+        "3) Ироничное, мемное или завуалированное описание с эвфемизмами и намёками (считывай скрытый смысл, "
+        "например намёки на криминал, запрещённые вещества, киллеров или пародийное описание известных героев, а не читай буквально).\n"
+        "Правила количества вариантов:\n"
+        "- Для любого широкого, неоднозначного запроса, подбора по настроению или поиска аналогов ОБЯЗАТЕЛЬНО верни 4–5 разных реально существующих вариантов, от наиболее точного к менее очевидным.\n"
+        "- Возвращай 1–2 варианта ТОЛЬКО если в запросе есть уникальные якоря (например, конкретное имя актёра/персонажа + редкий сеттинг), однозначно указывающие на одно произведение.\n"
+        "- Не выдумывай несуществующие названия.\n"
         "Ответь СТРОГО валидным JSON-массивом без пояснений вне JSON и без markdown-разметки:\n"
-        '[{"clue": "краткая связка фактов до 10 слов, почему это подходит", "ru": "Название на русском", "en": "Original or English title", "year": "YYYY"}]\n'
+        '[{"clue": "краткая связка фактов до 10 слов", "ru": "Название 1 на русском", "en": "Original or English title 1", "year": "YYYY"}, '
+        '{"clue": "краткая связка фактов до 10 слов", "ru": "Название 2 на русском", "en": "Original or English title 2", "year": "YYYY"}]\n'
         "Поле clue заполняй первым, чтобы проверить совпадение фактов до выбора названия. "
-        "Если запрос вообще не относится к поиску медиа, верни []."
+        "Если запрос вообще не относится к поиску или подбору медиа, верни []."
     )
 
     payload = {
         "model": MODEL_NAME,
-        "temperature": 0.3,
-        "max_tokens": 600,
+        "temperature": 0.35,
+        "max_tokens": 950,
         "messages": [
             {"role": "system", "content": system_prompt},
             {"role": "user", "content": description},
@@ -292,16 +309,16 @@ def _call_gigachat(category_label: str, description: str) -> List[Dict[str, str]
 
             choices = data.get("choices") or []
             if not choices:
-                return []
+                return [], False
 
             choice = choices[0]
             if choice.get("finish_reason") == "blacklist":
-                return []
+                return [], True
 
             content = choice.get("message", {}).get("content", "")
-            return _extract_json_list(content)
+            return _extract_json_list(content), False
 
-    return []
+    return [], False
 
 
 def guess_titles(
@@ -321,7 +338,7 @@ def guess_titles(
     cleaned = " ".join(description.strip().split())
 
     try:
-        items = _call_gigachat(category_label, cleaned)
+        items, blocked = _call_gigachat(category_label, cleaned)
     except requests.Timeout:
         log_error("GigaChat", "Timeout")
         return [], "Сервис не ответил вовремя. Попробуй ещё раз."
@@ -335,6 +352,9 @@ def guess_titles(
     except Exception as e:
         log_error("GigaChat", e)
         return [], "Не удалось выполнить поиск."
+
+    if blocked:
+        return [], "⚠️ Запрос отклонён модерацией нейросети — попробуй сформулировать мягче."
 
     if not items:
         return [], "Ничего не нашлось. Попробуй описать иначе."
