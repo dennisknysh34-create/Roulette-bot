@@ -53,12 +53,11 @@ from core import (
     unban_item,
 )
 from gigachat_search import (
-    MODEL_NAME,
-    _get_access_token,
-    _request_lock,
+    active_model_name,
+    active_provider_label,
+    check_ai_status,
     guess_titles,
     has_gigachat_key,
-    ping_gigachat,
     resolve_candidates,
     validate_query,
 )
@@ -607,7 +606,7 @@ def kb_card(item, fav_flag, has_batch=False, has_cat=True):
         row2.append(types.InlineKeyboardButton("⚙️ Фильтры", callback_data=f"cat:{item['cat']}"))
     kb.row(*row2)
 
-    yt_url = f"{_H}www.youtube.com/results?search_query={quote_plus(item['trailer_q'])}"
+    yt_url = f"{_H}[www.youtube.com/results?search_query=](https://www.youtube.com/results?search_query=){quote_plus(item['trailer_q'])}"
     kb.row(
         types.InlineKeyboardButton("▶️ Трейлер", url=yt_url),
         types.InlineKeyboardButton(item["url_label"], url=item["url"]),
@@ -914,51 +913,11 @@ def _ping(name, fn):
         return f"❌ <b>{esc(name)}:</b> сбой ({esc(str(e)[:45])}, {ms} мс)"
 
 
-def _check_gigachat_status():
-    t0 = time.time()
-    if not has_gigachat_key():
-        ms = int((time.time() - t0) * 1000)
-        return f"❌ <b>GigaChat:</b> нет GIGACHAT_CREDENTIALS ({ms} мс)", None, "нет GIGACHAT_CREDENTIALS"
-
-    try:
-        with _request_lock:
-            r = None
-            for attempt in range(2):
-                token = _get_access_token(force_refresh=(attempt == 1))
-                r = get_session().get(
-                    f"{_H}api.giga.chat/v1/balance",
-                    headers={"Accept": "application/json", "Authorization": f"Bearer {token}"},
-                    timeout=5,
-                    verify=False,
-                )
-                if r.status_code == 401 and attempt == 0:
-                    continue
-                break
-
-            ms = int((time.time() - t0) * 1000)
-            if r.status_code == 200:
-                bal = (r.json() or {}).get("balance")
-                line = f"✅ <b>GigaChat:</b> HTTP 200 ({esc(MODEL_NAME)}) ({ms} мс)"
-                if isinstance(bal, list) and bal:
-                    return line, bal, None
-                return line, None, "пустой ответ"
-
-            if r.status_code == 403:
-                ok, info = ping_gigachat()
-                ms2 = int((time.time() - t0) * 1000)
-                return f"{'✅' if ok else '❌'} <b>GigaChat:</b> {esc(info)} ({ms2} мс)", None, "недоступно для тарифа (HTTP 403)"
-
-            return f"❌ <b>GigaChat:</b> HTTP {r.status_code} ({esc(MODEL_NAME)}) ({ms} мс)", None, f"HTTP {r.status_code}"
-    except Exception as e:
-        ms = int((time.time() - t0) * 1000)
-        return f"❌ <b>GigaChat:</b> сбой ({esc(str(e)[:45])}, {ms} мс)", None, str(e)[:60]
-
-
 def run_status_report():
     sess = get_session()
 
     def p_steam():
-        r = sess.get(f"{_H}store.steampowered.com/api/appdetails", params={"appids": "730", "cc": "ru"}, headers=HEADERS, timeout=4)
+        r = sess.get(f"{_H}[store.steampowered.com/api/appdetails](https://store.steampowered.com/api/appdetails)", params={"appids": "730", "cc": "ru"}, headers=HEADERS, timeout=4)
         return r.status_code == 200, f"HTTP {r.status_code}"
 
     def p_tmdb():
@@ -995,7 +954,7 @@ def run_status_report():
             pool.submit(_ping, "AniList", p_anilist),
             pool.submit(_ping, "Shikimori", p_shiki),
         ]
-        f_gc = pool.submit(_check_gigachat_status)
+        f_gc = pool.submit(check_ai_status)
         checks = [f.result() for f in futs]
         gc_line, gc_bal, gc_bal_err = f_gc.result()
         checks.append(gc_line)
@@ -1011,15 +970,19 @@ def run_status_report():
     ]
 
     if gc_bal:
-        lines.append(f"\n🧠 <b>Остаток токенов GigaChat</b> (модель: <code>{esc(MODEL_NAME)}</code>):")
+        lines.append(f"\n🧠 <b>Остаток токенов GigaChat</b> (модель: <code>{esc(active_model_name())}</code>):")
         for b in gc_bal:
             u_name = b.get("usage") or "?"
             val = b.get("value")
             val_s = f"{int(val):,}".replace(",", " ") if isinstance(val, (int, float)) else str(val)
             lines.append(f"• <code>{esc(u_name)}</code>: {val_s}")
+    elif gc_bal_err:
+        lines.append(
+            f"\n🧠 <b>GigaChat:</b> модель <code>{esc(active_model_name())}</code> • баланс по API: {esc(gc_bal_err)}"
+        )
     elif has_gigachat_key():
         lines.append(
-            f"\n🧠 <b>GigaChat:</b> модель <code>{esc(MODEL_NAME)}</code> • баланс по API: {esc(gc_bal_err or 'недоступно')}"
+            f"\n🧠 <b>Провайдер ИИ:</b> {esc(active_provider_label())} • модель <code>{esc(active_model_name())}</code>"
         )
 
     if errs:
@@ -1113,7 +1076,7 @@ def _handle_cb(call):
         show_bans(chat_id, uid, 0, call.message)
         return
 
-    # --- Рандом внутри категории (и совместимость со старыми кнопками rnd) ---
+    # --- Рандом внутри категории ---
     if data.startswith("rnd_cat:"):
         cat = data.split(":", 1)[1]
         st["cat"] = cat
@@ -1362,13 +1325,13 @@ def _handle_cb(call):
         safe_edit(chat_id, call.message, f"✍️ Напиши название в чат ({examples}):", kb)
         return
 
-    # --- Поиск по описанию (GigaChat) ---
+    # --- Поиск по описанию (GigaChat / Cloud.ru) ---
     if data == "ai_menu":
         st["rnd_mode"] = False
         if not has_gigachat_key():
             bot.send_message(
                 chat_id,
-                "⚠️ Добавь <code>GIGACHAT_CREDENTIALS</code> в настройках Bothost → «Переменные» и перезапусти бота.",
+                "⚠️ Добавь <code>CLOUDRU_API_KEY</code> или <code>GIGACHAT_CREDENTIALS</code> в настройках Bothost → «Переменные» и перезапусти бота.",
                 reply_markup=kb_main(),
             )
             return
