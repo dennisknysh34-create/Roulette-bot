@@ -917,7 +917,7 @@ def run_status_report():
     sess = get_session()
 
     def p_steam():
-        r = sess.get(f"{_H}[store.steampowered.com/api/appdetails](https://store.steampowered.com/api/appdetails)", params={"appids": "730", "cc": "ru"}, headers=HEADERS, timeout=4)
+        r = sess.get(f"{_H}store.steampowered.com/api/appdetails", params={"appids": "730", "cc": "ru"}, headers=HEADERS, timeout=4)
         return r.status_code == 200, f"HTTP {r.status_code}"
 
     def p_tmdb():
