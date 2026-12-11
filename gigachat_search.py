@@ -24,6 +24,7 @@ from core import (
     SHIKI_BASE,
     SHIKI_HEADERS,
     TMDB_API_KEY,
+    esc,
     get_session,
     is_mostly_russian,
     log_error,
@@ -35,11 +36,20 @@ from tmdb import _is_animation, _tmdb_get, make_tmdb_item
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 _H = "https" + "://"
+
+# Sber Studio (GigaChat API)
 OAUTH_URL = f"{_H}ngw.devices.sberbank.ru:9443/api/v2/oauth"
 CHAT_URL = f"{_H}api.giga.chat/v1/chat/completions"
 MODELS_URL = f"{_H}api.giga.chat/v1/models"
 SCOPE = "GIGACHAT_API_PERS"
-MODEL_NAME = os.environ.get("GIGACHAT_MODEL", "GigaChat-3-Ultra").strip() or "GigaChat-3-Ultra"
+SBER_MODEL_NAME = os.environ.get("GIGACHAT_MODEL", "GigaChat-3-Ultra").strip() or "GigaChat-3-Ultra"
+
+# Cloud.ru Foundation Models
+CLOUDRU_BASE_URL = f"{_H}foundation-models.api.cloud.ru/v1"
+CLOUDRU_MODEL_NAME = (
+    os.environ.get("CLOUDRU_MODEL", "GigaChat/GigaChat-4-708B-A41").strip()
+    or "GigaChat/GigaChat-4-708B-A41"
+)
 
 MIN_LEN = 4
 MAX_LEN = 350
@@ -106,7 +116,7 @@ _token_expires_at: float = 0.0
 _user_last_call: Dict[int, float] = {}
 
 
-def _get_credentials(required: bool = True) -> str:
+def _get_sber_credentials(required: bool = True) -> str:
     creds = os.environ.get("GIGACHAT_CREDENTIALS", "").strip()
     if creds.lower().startswith("basic "):
         creds = creds[6:].strip()
@@ -115,8 +125,39 @@ def _get_credentials(required: bool = True) -> str:
     return creds
 
 
+def _get_cloudru_key(required: bool = True) -> str:
+    key = os.environ.get("CLOUDRU_API_KEY", "").strip()
+    if key.lower().startswith("bearer "):
+        key = key[7:].strip()
+    if required and not key:
+        raise RuntimeError("Не задана переменная окружения CLOUDRU_API_KEY")
+    return key
+
+
+def active_provider() -> str:
+    mode = (os.environ.get("AI_PROVIDER") or os.environ.get("GIGACHAT_PROVIDER") or "auto").strip().lower()
+    if mode in ("cloudru", "cloud"):
+        return "cloudru"
+    if mode in ("sber", "gigachat"):
+        return "sber"
+    return "cloudru" if _get_cloudru_key(required=False) else "sber"
+
+
+def active_provider_label() -> str:
+    return "Cloud.ru" if active_provider() == "cloudru" else "Sber Studio"
+
+
+def active_model_name() -> str:
+    return CLOUDRU_MODEL_NAME if active_provider() == "cloudru" else SBER_MODEL_NAME
+
+
+MODEL_NAME = active_model_name()
+
+
 def has_gigachat_key() -> bool:
-    return bool(_get_credentials(required=False))
+    if active_provider() == "cloudru":
+        return bool(_get_cloudru_key(required=False))
+    return bool(_get_sber_credentials(required=False))
 
 
 def validate_query(text: str) -> Tuple[bool, Optional[str]]:
@@ -161,7 +202,7 @@ def _get_access_token(force_refresh: bool = False) -> str:
             "Content-Type": "application/x-www-form-urlencoded",
             "Accept": "application/json",
             "RqUID": str(uuid.uuid4()),
-            "Authorization": f"Basic {_get_credentials()}",
+            "Authorization": f"Basic {_get_sber_credentials()}",
         }
         resp = get_session().post(
             OAUTH_URL,
@@ -188,7 +229,19 @@ def _get_access_token(force_refresh: bool = False) -> str:
 
 
 def ping_gigachat() -> Tuple[bool, str]:
-    if not has_gigachat_key():
+    prov = active_provider()
+    if prov == "cloudru":
+        key = _get_cloudru_key(required=False)
+        if not key:
+            return False, "нет CLOUDRU_API_KEY"
+        r = get_session().get(
+            f"{CLOUDRU_BASE_URL}/models",
+            headers={"Accept": "application/json", "Authorization": f"Bearer {key}"},
+            timeout=6,
+        )
+        return r.status_code == 200, f"HTTP {r.status_code} ({CLOUDRU_MODEL_NAME})"
+
+    if not _get_sber_credentials(required=False):
         return False, "нет GIGACHAT_CREDENTIALS"
     token = _get_access_token()
     r = get_session().get(
@@ -197,14 +250,75 @@ def ping_gigachat() -> Tuple[bool, str]:
         timeout=5,
         verify=False,
     )
-    return r.status_code == 200, f"HTTP {r.status_code} ({MODEL_NAME})"
+    return r.status_code == 200, f"HTTP {r.status_code} ({SBER_MODEL_NAME})"
+
+
+def check_ai_status() -> Tuple[str, Optional[list], Optional[str]]:
+    t0 = time.time()
+    prov = active_provider()
+
+    if prov == "cloudru":
+        key = _get_cloudru_key(required=False)
+        if not key:
+            ms = int((time.time() - t0) * 1000)
+            return f"❌ <b>GigaChat (Cloud.ru):</b> нет CLOUDRU_API_KEY ({ms} мс)", None, None
+        try:
+            r = get_session().get(
+                f"{CLOUDRU_BASE_URL}/models",
+                headers={"Accept": "application/json", "Authorization": f"Bearer {key}"},
+                timeout=6,
+            )
+            ms = int((time.time() - t0) * 1000)
+            if r.status_code == 200:
+                return f"✅ <b>GigaChat (Cloud.ru):</b> HTTP 200 ({esc(CLOUDRU_MODEL_NAME)}) ({ms} мс)", None, None
+            return f"❌ <b>GigaChat (Cloud.ru):</b> HTTP {r.status_code} ({esc(CLOUDRU_MODEL_NAME)}) ({ms} мс)", None, None
+        except Exception as e:
+            ms = int((time.time() - t0) * 1000)
+            return f"❌ <b>GigaChat (Cloud.ru):</b> сбой ({esc(str(e)[:45])}, {ms} мс)", None, None
+
+    if not _get_sber_credentials(required=False):
+        ms = int((time.time() - t0) * 1000)
+        return f"❌ <b>GigaChat (Sber):</b> нет GIGACHAT_CREDENTIALS ({ms} мс)", None, "нет GIGACHAT_CREDENTIALS"
+
+    try:
+        with _request_lock:
+            r = None
+            for attempt in range(2):
+                token = _get_access_token(force_refresh=(attempt == 1))
+                r = get_session().get(
+                    f"{_H}api.giga.chat/v1/balance",
+                    headers={"Accept": "application/json", "Authorization": f"Bearer {token}"},
+                    timeout=5,
+                    verify=False,
+                )
+                if r.status_code == 401 and attempt == 0:
+                    continue
+                break
+
+            ms = int((time.time() - t0) * 1000)
+            if r.status_code == 200:
+                bal = (r.json() or {}).get("balance")
+                line = f"✅ <b>GigaChat (Sber):</b> HTTP 200 ({esc(SBER_MODEL_NAME)}) ({ms} мс)"
+                if isinstance(bal, list) and bal:
+                    return line, bal, None
+                return line, None, "пустой ответ"
+
+            if r.status_code == 403:
+                ok, info = ping_gigachat()
+                ms2 = int((time.time() - t0) * 1000)
+                return f"{'✅' if ok else '❌'} <b>GigaChat (Sber):</b> {esc(info)} ({ms2} мс)", None, "недоступно для тарифа (HTTP 403)"
+
+            return f"❌ <b>GigaChat (Sber):</b> HTTP {r.status_code} ({esc(SBER_MODEL_NAME)}) ({ms} мс)", None, f"HTTP {r.status_code}"
+    except Exception as e:
+        ms = int((time.time() - t0) * 1000)
+        return f"❌ <b>GigaChat (Sber):</b> сбой ({esc(str(e)[:45])}, {ms} мс)", None, str(e)[:60]
 
 
 def _extract_json_list(raw_text: str) -> List[Dict[str, str]]:
     if not raw_text:
         return []
 
-    cleaned = raw_text.strip()
+    cleaned = re.sub(r"<think>.*?</think>", "", raw_text, flags=re.DOTALL).strip()
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```[a-zA-Z]*\s*", "", cleaned)
         cleaned = re.sub(r"\s*```$", "", cleaned).strip()
@@ -258,8 +372,8 @@ def _extract_json_list(raw_text: str) -> List[Dict[str, str]]:
     return results
 
 
-def _call_gigachat(category_label: str, description: str) -> Tuple[List[Dict[str, str]], bool]:
-    system_prompt = (
+def _build_system_prompt(category_label: str) -> str:
+    return (
         f"Ты эксперт по каталогу медиа. Пользователь ищет {category_label} по текстовому запросу. "
         "Запрос может быть сформулирован в любом из трёх форматов:\n"
         "1) Поиск конкретного произведения по обрывкам памяти (сюжет, сцены, актёры, режиссёр, сеттинг, детали).\n"
@@ -277,12 +391,60 @@ def _call_gigachat(category_label: str, description: str) -> Tuple[List[Dict[str
         "Если запрос вообще не относится к поиску или подбору медиа, верни []."
     )
 
+
+def _call_cloudru(category_label: str, description: str) -> Tuple[List[Dict[str, str]], bool]:
+    api_key = _get_cloudru_key()
     payload = {
-        "model": MODEL_NAME,
+        "model": CLOUDRU_MODEL_NAME,
+        "temperature": 0.45,
+        "top_p": 0.95,
+        "presence_penalty": 0,
+        "max_tokens": 2500,
+        "provider": {"sort": "price"},
+        "messages": [
+            {"role": "system", "content": _build_system_prompt(category_label)},
+            {"role": "user", "content": description},
+        ],
+    }
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        "Authorization": f"Bearer {api_key}",
+    }
+
+    with _request_lock:
+        resp = get_session().post(
+            f"{CLOUDRU_BASE_URL}/chat/completions",
+            headers=headers,
+            json=payload,
+            timeout=45,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+
+    choices = data.get("choices") or []
+    if not choices:
+        return [], False
+
+    choice = choices[0]
+    if choice.get("finish_reason") in ("blacklist", "content_filter"):
+        return [], True
+
+    msg = choice.get("message") or {}
+    content = msg.get("content") or ""
+    items = _extract_json_list(content)
+    if not items and msg.get("reasoning_content"):
+        items = _extract_json_list(msg["reasoning_content"])
+    return items, False
+
+
+def _call_sber(category_label: str, description: str) -> Tuple[List[Dict[str, str]], bool]:
+    payload = {
+        "model": SBER_MODEL_NAME,
         "temperature": 0.35,
         "max_tokens": 950,
         "messages": [
-            {"role": "system", "content": system_prompt},
+            {"role": "system", "content": _build_system_prompt(category_label)},
             {"role": "user", "content": description},
         ],
     }
@@ -312,10 +474,10 @@ def _call_gigachat(category_label: str, description: str) -> Tuple[List[Dict[str
                 return [], False
 
             choice = choices[0]
-            if choice.get("finish_reason") == "blacklist":
+            if choice.get("finish_reason") in ("blacklist", "content_filter"):
                 return [], True
 
-            content = choice.get("message", {}).get("content", "")
+            content = (choice.get("message") or {}).get("content", "")
             return _extract_json_list(content), False
 
     return [], False
@@ -336,21 +498,26 @@ def guess_titles(
 
     category_label = CATEGORY_LABELS.get(category, "произведение")
     cleaned = " ".join(description.strip().split())
+    prov = active_provider()
+    tag = "CloudRu" if prov == "cloudru" else "GigaChat"
 
     try:
-        items, blocked = _call_gigachat(category_label, cleaned)
+        if prov == "cloudru":
+            items, blocked = _call_cloudru(category_label, cleaned)
+        else:
+            items, blocked = _call_sber(category_label, cleaned)
     except requests.Timeout:
-        log_error("GigaChat", "Timeout")
+        log_error(tag, "Timeout")
         return [], "Сервис не ответил вовремя. Попробуй ещё раз."
     except requests.HTTPError as e:
         status = e.response.status_code if e.response is not None else 0
         body = (e.response.text[:120] if e.response is not None else "")
-        log_error("GigaChat", f"HTTP {status}: {body}")
+        log_error(tag, f"HTTP {status}: {body}")
         if status == 429:
             return [], "Слишком много запросов. Попробуй через пару секунд."
         return [], "Ошибка внешнего сервиса поиска."
     except Exception as e:
-        log_error("GigaChat", e)
+        log_error(tag, e)
         return [], "Не удалось выполнить поиск."
 
     if blocked:
