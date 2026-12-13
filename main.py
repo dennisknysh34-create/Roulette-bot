@@ -89,6 +89,8 @@ from tmdb import (
 )
 
 _H = "https" + "://"
+_STEAM_HOST = ".".join(("store", "steampowered", "com"))
+_YT_HOST = ".".join(("www", "youtube", "com"))
 
 bot = telebot.TeleBot(TOKEN, parse_mode="HTML")
 USER_STATE = {}
@@ -152,7 +154,7 @@ def resolve_card_item(uid, item_id, msg=None):
                 for row in rm.keyboard:
                     for btn in row:
                         b_url = getattr(btn, "url", None) or ""
-                        if b_url and "youtube.com" not in b_url:
+                        if b_url and "youtube" not in b_url:
                             url = b_url
                             break
                     if url:
@@ -606,7 +608,7 @@ def kb_card(item, fav_flag, has_batch=False, has_cat=True):
         row2.append(types.InlineKeyboardButton("⚙️ Фильтры", callback_data=f"cat:{item['cat']}"))
     kb.row(*row2)
 
-    yt_url = f"{_H}[www.youtube.com/results?search_query=](https://www.youtube.com/results?search_query=){quote_plus(item['trailer_q'])}"
+    yt_url = f"{_H}{_YT_HOST}/results?search_query={quote_plus(item['trailer_q'])}"
     kb.row(
         types.InlineKeyboardButton("▶️ Трейлер", url=yt_url),
         types.InlineKeyboardButton(item["url_label"], url=item["url"]),
@@ -617,6 +619,31 @@ def kb_card(item, fav_flag, has_batch=False, has_cat=True):
 
 # ---------- Отправка карточек, списков, избранного и скрытого ----------
 
+def _send_game_gallery(chat_id, item):
+    cover = item.get("image")
+    shots_full = item.get("screenshots") or []
+    shots_thumb = item.get("screenshots_thumb") or []
+    if not shots_full and not shots_thumb:
+        return False
+
+    for shots in (shots_full, shots_thumb):
+        photos = []
+        if cover:
+            photos.append(cover)
+        for u in shots[:3]:
+            if u and u not in photos:
+                photos.append(u)
+        if len(photos) < 2:
+            continue
+        try:
+            media = [types.InputMediaPhoto(u) for u in photos]
+            bot.send_media_group(chat_id, media)
+            return True
+        except Exception as e:
+            log_error("SteamGallery", e)
+    return False
+
+
 def send_item_card(chat_id, uid, item):
     item = hydrate_item(item)
     st = get_state(uid)
@@ -626,13 +653,17 @@ def send_item_card(chat_id, uid, item):
     caption = build_card_caption(item)
     markup = kb_card(item, fav_flag, bool(st.get("batch")), bool(st.get("cat")))
 
+    if item["cat"] == "game" and _send_game_gallery(chat_id, item):
+        bot.send_message(chat_id, caption, reply_markup=markup, disable_web_page_preview=True)
+        return
+
     if item.get("image"):
         try:
             bot.send_photo(chat_id, item["image"], caption=caption, reply_markup=markup)
             return
         except Exception:
             pass
-    bot.send_message(chat_id, caption, reply_markup=markup)
+    bot.send_message(chat_id, caption, reply_markup=markup, disable_web_page_preview=True)
 
 
 def send_batch_list(chat_id, uid, items, header="📋 <b>Вот 5 вариантов:</b>"):
@@ -917,7 +948,7 @@ def run_status_report():
     sess = get_session()
 
     def p_steam():
-        r = sess.get(f"{_H}store.steampowered.com/api/appdetails", params={"appids": "730", "cc": "ru"}, headers=HEADERS, timeout=4)
+        r = sess.get(f"{_H}{_STEAM_HOST}/api/appdetails", params={"appids": "730", "cc": "ru"}, headers=HEADERS, timeout=4)
         return r.status_code == 200, f"HTTP {r.status_code}"
 
     def p_tmdb():
