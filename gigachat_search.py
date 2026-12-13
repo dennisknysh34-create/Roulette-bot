@@ -36,16 +36,21 @@ from tmdb import _is_animation, _tmdb_get, make_tmdb_item
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 _H = "https" + "://"
+_SBER_OAUTH_HOST = ".".join(("ngw", "devices", "sberbank", "ru")) + ":9443"
+_SBER_API_HOST = ".".join(("api", "giga", "chat"))
+_CLOUDRU_HOST = ".".join(("foundation-models", "api", "cloud", "ru"))
+_STEAM_HOST = ".".join(("store", "steampowered", "com"))
 
 # Sber Studio (GigaChat API)
-OAUTH_URL = f"{_H}ngw.devices.sberbank.ru:9443/api/v2/oauth"
-CHAT_URL = f"{_H}api.giga.chat/v1/chat/completions"
-MODELS_URL = f"{_H}api.giga.chat/v1/models"
+OAUTH_URL = f"{_H}{_SBER_OAUTH_HOST}/api/v2/oauth"
+CHAT_URL = f"{_H}{_SBER_API_HOST}/v1/chat/completions"
+MODELS_URL = f"{_H}{_SBER_API_HOST}/v1/models"
+BALANCE_URL = f"{_H}{_SBER_API_HOST}/v1/balance"
 SCOPE = "GIGACHAT_API_PERS"
 SBER_MODEL_NAME = os.environ.get("GIGACHAT_MODEL", "GigaChat-3-Ultra").strip() or "GigaChat-3-Ultra"
 
 # Cloud.ru Foundation Models
-CLOUDRU_BASE_URL = f"{_H}foundation-models.api.cloud.ru/v1"
+CLOUDRU_BASE_URL = f"{_H}{_CLOUDRU_HOST}/v1"
 CLOUDRU_MODEL_NAME = (
     os.environ.get("CLOUDRU_MODEL", "GigaChat/GigaChat-4-708B-A41").strip()
     or "GigaChat/GigaChat-4-708B-A41"
@@ -286,7 +291,7 @@ def check_ai_status() -> Tuple[str, Optional[list], Optional[str]]:
             for attempt in range(2):
                 token = _get_access_token(force_refresh=(attempt == 1))
                 r = get_session().get(
-                    f"{_H}api.giga.chat/v1/balance",
+                    BALANCE_URL,
                     headers={"Accept": "application/json", "Authorization": f"Bearer {token}"},
                     timeout=5,
                     verify=False,
@@ -574,7 +579,7 @@ def _resolve_steam_one(cand: Dict[str, str], region: str = "ru") -> Optional[dic
         for cc in regions:
             try:
                 r = sess.get(
-                    f"{_H}[store.steampowered.com/api/storesearch/](https://store.steampowered.com/api/storesearch/)",
+                    f"{_H}{_STEAM_HOST}/api/storesearch/",
                     params={"term": q, "l": "russian", "cc": cc},
                     headers=HEADERS,
                     timeout=7,
@@ -636,7 +641,7 @@ def _resolve_steam_one(cand: Dict[str, str], region: str = "ru") -> Optional[dic
         "has_discount": has_discount,
         "short_meta": " • ".join(short_parts) or "Steam",
         "short_tags": "",
-        "url": f"{_H}[store.steampowered.com/app/](https://store.steampowered.com/app/){appid}/",
+        "url": f"{_H}{_STEAM_HOST}/app/{appid}/",
         "url_label": "🎮 Открыть в Steam",
         "trailer_q": f"{title} gameplay trailer",
     }
