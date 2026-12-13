@@ -15,6 +15,8 @@ from core import (
 )
 
 _H = "https" + "://"
+_STEAM_HOST = ".".join(("store", "steampowered", "com"))
+_GS_HOST = ".".join(("gamestatus", "info"))
 
 CURATED_STEAM_TAGS = [
     ("615955", "📈 Инкременталка (Idler)"),
@@ -65,7 +67,7 @@ def get_steam_all_tags():
         return cached
     try:
         r = get_session().get(
-            f"{_H}store.steampowered.com/tagdata/populartags/russian",
+            f"{_H}{_STEAM_HOST}/tagdata/populartags/russian",
             headers=HEADERS,
             timeout=10,
         )
@@ -130,7 +132,7 @@ def is_unreleased_date(date_str):
 def parse_steam_search_html(raw_html):
     games = []
     tag_map = dict(get_steam_all_tags())
-    chunks = raw_html.split(f'<a href="{_H}store.steampowered.com/app/')
+    chunks = raw_html.split(f'<a href="{_H}{_STEAM_HOST}/app/')
     for chunk in chunks[1:]:
         m_id = re.match(r"(\d+)/", chunk)
         if not m_id:
@@ -202,7 +204,7 @@ def parse_steam_search_html(raw_html):
             "has_discount": bool(discount_str),
             "short_meta": " • ".join(short_parts) or "Steam",
             "short_tags": ", ".join(tag_names),
-            "url": f"{_H}store.steampowered.com/app/{appid}/",
+            "url": f"{_H}{_STEAM_HOST}/app/{appid}/",
             "url_label": "🎮 Открыть в Steam",
             "trailer_q": f"{title} gameplay trailer",
         })
@@ -255,7 +257,7 @@ def fetch_steam_search(tags, g_region, g_price, g_mode, g_sort):
         params["start"] = start
         try:
             r = sess.get(
-                f"{_H}store.steampowered.com/search/results/",
+                f"{_H}{_STEAM_HOST}/search/results/",
                 params=params,
                 headers=HEADERS,
                 timeout=12,
@@ -309,7 +311,7 @@ def fetch_steam_search(tags, g_region, g_price, g_mode, g_sort):
 def _fetch_appdetails(appid, cc):
     try:
         r = get_session().get(
-            f"{_H}store.steampowered.com/api/appdetails",
+            f"{_H}{_STEAM_HOST}/api/appdetails",
             params={"appids": appid, "cc": cc, "l": "russian"},
             headers=HEADERS,
             timeout=6.5,
@@ -327,7 +329,7 @@ def _fetch_game_tags(appid):
     """Забирает до 7 пользовательских тегов прямо со страницы игры в Steam на русском."""
     try:
         r = get_session().get(
-            f"{_H}store.steampowered.com/app/{appid}/",
+            f"{_H}{_STEAM_HOST}/app/{appid}/",
             params={"l": "russian"},
             headers=HEADERS,
             cookies={"birthtime": "568022401", "mature_content": "1", "wants_mature_content": "1"},
@@ -369,7 +371,7 @@ def _fetch_gamestatus_raw(title):
     gs_res = ""
     try:
         r = get_session().get(
-            f"{_H}gamestatus.info/back/api/gameinfo/game/{slug}/",
+            f"{_H}{_GS_HOST}/back/api/gameinfo/game/{slug}/",
             headers=HEADERS,
             timeout=2.5,
         )
@@ -412,7 +414,7 @@ def _resolve_crack_status(gs_res, is_free, drm_notice, categories):
 def hydrate_game(item):
     out = dict(item)
     appid = str(out["appid"])
-    ck = f"detail:game_v8:{appid}"
+    ck = f"detail:game_v9:{appid}"
     cached = CACHE.get(ck)
     if cached is not None:
         out.update(cached)
@@ -485,6 +487,19 @@ def hydrate_game(item):
         extra_lines.append(kz_line)
     extra_lines.append(f"🏴‍☠️ {crack_line}")
 
+    screenshots = []
+    screenshots_thumb = []
+    for sc in (d.get("screenshots") or []):
+        if not isinstance(sc, dict):
+            continue
+        full_u = (sc.get("path_full") or "").strip()
+        thumb_u = (sc.get("path_thumbnail") or "").strip()
+        if full_u or thumb_u:
+            screenshots.append(full_u or thumb_u)
+            screenshots_thumb.append(thumb_u or full_u)
+        if len(screenshots) >= 3:
+            break
+
     detail = {
         "title": title,
         "ru_title": title,
@@ -493,6 +508,8 @@ def hydrate_game(item):
         "extra": "\n".join(extra_lines),
         "desc": desc,
         "image": d.get("header_image"),
+        "screenshots": screenshots,
+        "screenshots_thumb": screenshots_thumb,
     }
     CACHE.set(ck, detail)
     out.update(detail)
@@ -505,7 +522,7 @@ def find_similar_games(query, banned, limit=5, region="ru"):
         items_found = []
         for cc in (region, "kz" if region == "ru" else "ru"):
             r = sess.get(
-                f"{_H}store.steampowered.com/api/storesearch/",
+                f"{_H}{_STEAM_HOST}/api/storesearch/",
                 params={"term": query, "l": "russian", "cc": cc},
                 headers=HEADERS,
                 timeout=8,
@@ -522,7 +539,7 @@ def find_similar_games(query, banned, limit=5, region="ru"):
         src_name = src["name"]
 
         r_page = sess.get(
-            f"{_H}store.steampowered.com/app/{src_id}/",
+            f"{_H}{_STEAM_HOST}/app/{src_id}/",
             params={"l": "english"},
             headers=HEADERS,
             cookies={"birthtime": "568022401", "mature_content": "1"},
