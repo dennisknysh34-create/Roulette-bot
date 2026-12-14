@@ -59,6 +59,43 @@ _UNRELEASED_MARKERS = (
     "q4 ",
 )
 
+_NSFW_TAG_MARKERS = (
+    "хентай",
+    "нагота",
+    "сексуальн",
+    "nsfw",
+    "эротик",
+    "эроге",
+    "порно",
+    "только для взрослых",
+    "hentai",
+    "nudity",
+    "sexual",
+    "eroge",
+    "adult only",
+)
+
+_NSFW_TITLE_MARKERS = (
+    "hentai",
+    "хентай",
+    "nsfw",
+    "porn",
+    "порно",
+    "eroge",
+    "эроге",
+    "xxx",
+)
+
+
+def _is_nsfw_tag_name(name):
+    low = (name or "").lower()
+    return any(m in low for m in _NSFW_TAG_MARKERS)
+
+
+def _is_nsfw_title(title):
+    low = (title or "").lower()
+    return any(m in low for m in _NSFW_TITLE_MARKERS)
+
 
 def get_steam_all_tags():
     ck = "steam_all_tags_ru"
@@ -80,6 +117,10 @@ def get_steam_all_tags():
     except Exception as e:
         log_error("SteamTags", e)
     return CURATED_STEAM_TAGS
+
+
+def get_steam_nsfw_tag_ids():
+    return {tid for tid, name in get_steam_all_tags() if _is_nsfw_tag_name(name)}
 
 
 def steam_tag_name(tid):
@@ -169,15 +210,19 @@ def parse_steam_search_html(raw_html):
         if not price_str and review_pct is None:
             continue
 
+        tag_ids = []
         tag_names = []
-        m_tags = re.search(r'data-ds-tagids="\[([\d,\s]+)\]"', chunk[:1400])
+        m_tags = re.search(r'data-ds-tagids="\[([\d,\s]+)\]"', chunk[:2000])
         if m_tags:
             for raw_tid in m_tags.group(1).split(","):
-                tname = tag_map.get(raw_tid.strip())
-                if tname and tname not in tag_names:
+                tid = raw_tid.strip()
+                if not tid:
+                    continue
+                if tid not in tag_ids:
+                    tag_ids.append(tid)
+                tname = tag_map.get(tid)
+                if tname and tname not in tag_names and len(tag_names) < 4:
                     tag_names.append(tname)
-                if len(tag_names) >= 4:
-                    break
 
         price_num = parse_price_num(price_str)
         is_free = price_num == 0.0
@@ -202,6 +247,7 @@ def parse_steam_search_html(raw_html):
             "price_num": price_num,
             "is_free": is_free,
             "has_discount": bool(discount_str),
+            "tag_ids": tag_ids,
             "short_meta": " • ".join(short_parts) or "Steam",
             "short_tags": ", ".join(tag_names),
             "url": f"{_H}{_STEAM_HOST}/app/{appid}/",
@@ -211,12 +257,18 @@ def parse_steam_search_html(raw_html):
     return games
 
 
-def fetch_steam_search(tags, g_region, g_price, g_mode, g_sort):
-    tags_str = ",".join(sorted(tags)) if tags else ""
-    ck = f"steam_v9:{g_region}:{tags_str}:{g_price}:{g_mode}:{g_sort}"
+def fetch_steam_search(tags, g_region, g_price, g_mode, g_sort, ex_tags=None, hide_nsfw=True):
+    tags_str = ",".join(sorted(str(t) for t in (tags or []) if str(t)))
+    ex_clean = sorted({str(t) for t in (ex_tags or []) if str(t)})
+    nsfw_flag = 1 if hide_nsfw else 0
+    ck = f"steam_v10:{g_region}:{tags_str}:{','.join(ex_clean)}:{nsfw_flag}:{g_price}:{g_mode}:{g_sort}"
     cached = CACHE.get(ck)
     if cached is not None:
         return cached
+
+    blocked_ids = set(ex_clean)
+    if hide_nsfw:
+        blocked_ids |= get_steam_nsfw_tag_ids()
 
     params = {
         "query": "",
@@ -248,10 +300,13 @@ def fetch_steam_search(tags, g_region, g_price, g_mode, g_sort):
     elif g_sort == "rev":
         params["sort_by"] = "Reviews_DESC"
 
-    pages = (0, 50, 100) if g_price in ("u500", "u1500") else (0, 50)
-    all_games = []
+    pages = (0, 50, 100, 150) if (blocked_ids or g_price in ("u500", "u1500")) else (0, 50)
+    filtered = []
     seen_app = set()
     sess = get_session()
+
+    cap_500 = 500.0 if g_region == "ru" else 3000.0
+    cap_1500 = 1500.0 if g_region == "ru" else 9000.0
 
     for start in pages:
         params["start"] = start
@@ -268,31 +323,29 @@ def fetch_steam_search(tags, g_region, g_price, g_mode, g_sort):
             raw_html = r.json().get("results_html", "")
             parsed = parse_steam_search_html(raw_html)
             for g in parsed:
-                if g["appid"] not in seen_app:
-                    seen_app.add(g["appid"])
-                    all_games.append(g)
-            if len(parsed) < 30:
+                if g["appid"] in seen_app:
+                    continue
+                seen_app.add(g["appid"])
+                if blocked_ids and (set(g.get("tag_ids") or ()) & blocked_ids):
+                    continue
+                if hide_nsfw and _is_nsfw_title(g.get("title", "")):
+                    continue
+                if g_price == "free" and not g["is_free"]:
+                    continue
+                if g_price in ("paid", "u500", "u1500", "sale") and (g["is_free"] or g["price_num"] is None):
+                    continue
+                if g_price == "sale" and not g["has_discount"]:
+                    continue
+                if g_price == "u500" and g["price_num"] > cap_500:
+                    continue
+                if g_price == "u1500" and g["price_num"] > cap_1500:
+                    continue
+                filtered.append(g)
+            if len(parsed) < 30 or len(filtered) >= 45:
                 break
         except Exception as e:
             log_error("SteamSearch", e)
             break
-
-    filtered = []
-    cap_500 = 500.0 if g_region == "ru" else 3000.0
-    cap_1500 = 1500.0 if g_region == "ru" else 9000.0
-
-    for g in all_games:
-        if g_price == "free" and not g["is_free"]:
-            continue
-        if g_price in ("paid", "u500", "u1500", "sale") and (g["is_free"] or g["price_num"] is None):
-            continue
-        if g_price == "sale" and not g["has_discount"]:
-            continue
-        if g_price == "u500" and g["price_num"] > cap_500:
-            continue
-        if g_price == "u1500" and g["price_num"] > cap_1500:
-            continue
-        filtered.append(g)
 
     min_pct = 68 if g_sort == "new" else 75
     good = [g for g in filtered if g["review_pct"] is not None and g["review_pct"] >= min_pct]
@@ -326,7 +379,7 @@ def _fetch_appdetails(appid, cc):
 
 
 def _fetch_game_tags(appid):
-    """Забирает до 7 пользовательских тегов прямо со страницы игры в Steam на русском."""
+    """Забирает пользовательские теги со страницы игры в Steam на русском."""
     try:
         r = get_session().get(
             f"{_H}{_STEAM_HOST}/app/{appid}/",
@@ -345,14 +398,14 @@ def _fetch_game_tags(appid):
                 name = clean_html(t.get("name", ""))
                 if name and name not in tags:
                     tags.append(name)
-                if len(tags) >= 7:
+                if len(tags) >= 15:
                     break
         if not tags:
             for raw_tag in re.findall(r'<a[^>]+class="app_tag"[^>]*>(.*?)</a>', r.text, re.S):
                 name = clean_html(raw_tag)
                 if name and name != "+" and name not in tags:
                     tags.append(name)
-                if len(tags) >= 7:
+                if len(tags) >= 15:
                     break
         return tags
     except Exception as e:
@@ -414,7 +467,7 @@ def _resolve_crack_status(gs_res, is_free, drm_notice, categories):
 def hydrate_game(item):
     out = dict(item)
     appid = str(out["appid"])
-    ck = f"detail:game_v9:{appid}"
+    ck = f"detail:game_v10:{appid}"
     cached = CACHE.get(ck)
     if cached is not None:
         out.update(cached)
@@ -459,6 +512,8 @@ def hydrate_game(item):
             kz_line = f"🇰🇿 КЗ: {kz_p['final_formatted']}{disc_k}"
         else:
             kz_line = ""
+
+    is_nsfw = _is_nsfw_title(title) or any(_is_nsfw_tag_name(t) for t in page_tags)
 
     if not page_tags:
         page_tags = [g.get("description", "").strip() for g in (d.get("genres") or []) if g.get("description")][:6]
@@ -510,13 +565,14 @@ def hydrate_game(item):
         "image": d.get("header_image"),
         "screenshots": screenshots,
         "screenshots_thumb": screenshots_thumb,
+        "is_nsfw": is_nsfw,
     }
     CACHE.set(ck, detail)
     out.update(detail)
     return out
 
 
-def find_similar_games(query, banned, limit=5, region="ru"):
+def find_similar_games(query, banned, limit=5, region="ru", ex_tags=None, hide_nsfw=True):
     try:
         sess = get_session()
         items_found = []
@@ -559,9 +615,9 @@ def find_similar_games(query, banned, limit=5, region="ru"):
         if not tag_ids:
             return src_name, []
 
-        pool = fetch_steam_search(tag_ids[:2], region, "any", "any", "pop")
+        pool = fetch_steam_search(tag_ids[:2], region, "any", "any", "pop", ex_tags=ex_tags, hide_nsfw=hide_nsfw)
         if len(pool) < 8:
-            pool = fetch_steam_search(tag_ids[:1], region, "any", "any", "pop")
+            pool = fetch_steam_search(tag_ids[:1], region, "any", "any", "pop", ex_tags=ex_tags, hide_nsfw=hide_nsfw)
 
         cands = [dict(g) for g in pool if g["appid"] != src_id and g["id"] not in banned]
         top_slice = cands[:25]
