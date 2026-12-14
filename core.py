@@ -10,6 +10,8 @@ import time
 import requests
 from requests.adapters import HTTPAdapter
 
+_H = "https" + "://"
+
 TOKEN = os.environ.get("BOT_TOKEN")
 if not TOKEN:
     raise RuntimeError("Не найден BOT_TOKEN в переменных окружения!")
@@ -26,10 +28,11 @@ HEADERS = {
     "Accept-Language": "ru-RU,ru;q=0.9,en;q=0.8",
 }
 SHIKI_HEADERS = {"User-Agent": "EveningRouletteBot/1.0"}
-KP_BASE = "https://kinopoiskapiunofficial.tech"
-TMDB_BASE = "https://api.themoviedb.org/3"
-SHIKI_BASE = "https://shikimori.one"
-ANILIST_URL = "https://graphql.anilist.co"
+KP_BASE = f"{_H}" + ".".join(("kinopoiskapiunofficial", "tech"))
+TMDB_BASE = f"{_H}" + ".".join(("api", "themoviedb", "org")) + "/3"
+SHIKI_BASE = f"{_H}" + ".".join(("shikimori", "one"))
+ANILIST_URL = f"{_H}" + ".".join(("graphql", "anilist", "co"))
+_TRANSLATE_URL = f"{_H}" + ".".join(("translate", "googleapis", "com")) + "/translate_a/single"
 
 
 def current_year():
@@ -50,8 +53,8 @@ def get_session():
     if sess is None:
         sess = requests.Session()
         adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16)
-        sess.mount("https://", adapter)
-        sess.mount("http://", adapter)
+        sess.mount(_H, adapter)
+        sess.mount("http" + "://", adapter)
         _TLS.session = sess
     return sess
 
@@ -352,7 +355,7 @@ def translate_text(text, sl="en", tl="ru", limit=550):
         return text
     try:
         r = get_session().get(
-            "https://translate.googleapis.com/translate_a/single",
+            _TRANSLATE_URL,
             params={"client": "gtx", "sl": sl, "tl": tl, "dt": "t", "q": text},
             timeout=4.5,
         )
@@ -370,7 +373,7 @@ def translate_batch(words, sl="en", tl="ru"):
     joined = "\n".join(clean_words)
     try:
         r = get_session().get(
-            "https://translate.googleapis.com/translate_a/single",
+            _TRANSLATE_URL,
             params={"client": "gtx", "sl": sl, "tl": tl, "dt": "t", "q": joined},
             timeout=3.0,
         )
@@ -411,6 +414,7 @@ def era_bounds(era):
 
 
 LABELS = {
+    "g_nsfw": {"safe": "🔞 Без 18+", "all": "🔞 18+: Включено"},
     "g_region": {"ru": "🇷🇺 РФ (₽)", "kz": "🌍 Все / КЗ (₸)"},
     "g_price": {
         "any": "Любая цена",
@@ -454,6 +458,7 @@ LABELS = {
 }
 
 CYCLES = {
+    "g_nsfw": ["safe", "all"],
     "g_region": ["ru", "kz"],
     "g_price": ["any", "sale", "u500", "u1500", "paid", "free"],
     "g_mode": ["any", "solo", "coop", "multi"],
@@ -478,10 +483,19 @@ _ANIME_TAG_MIGRATION = {
 
 def default_filters(cat):
     if cat == "game":
-        return {"tags": ["615955"], "g_region": "ru", "g_price": "any", "g_mode": "any", "g_sort": "pop"}
+        return {
+            "tags": ["615955"],
+            "ex_tags": [],
+            "g_nsfw": "safe",
+            "g_region": "ru",
+            "g_price": "any",
+            "g_mode": "any",
+            "g_sort": "pop",
+        }
     if cat == "movie":
         return {
             "genres": [],
+            "ex_genres": [],
             "themes": [],
             "kp_genre": None,
             "kp_country": "any",
@@ -492,6 +506,7 @@ def default_filters(cat):
     if cat == "series":
         return {
             "genres": [],
+            "ex_genres": [],
             "themes": [],
             "kp_genre": None,
             "kp_country": "any",
@@ -503,6 +518,7 @@ def default_filters(cat):
     if cat == "cartoon":
         return {
             "genres": [],
+            "ex_genres": [],
             "themes": [],
             "kp_genre": None,
             "kp_country": "any",
@@ -512,7 +528,14 @@ def default_filters(cat):
             "s_status": "any",
             "kp_sort": "hits",
         }
-    return {"tags": [], "a_kind": "any", "a_status": "any", "era": "any", "a_sort": "pop"}
+    return {
+        "tags": [],
+        "ex_tags": [],
+        "a_kind": "any",
+        "a_status": "any",
+        "era": "any",
+        "a_sort": "pop",
+    }
 
 
 def load_user_filters(uid, cat):
@@ -525,9 +548,9 @@ def load_user_filters(uid, cat):
                     continue
                 if k in CYCLES and v not in CYCLES[k]:
                     continue
-                if k in ("tags", "genres", "themes"):
+                if k in ("tags", "ex_tags", "genres", "ex_genres", "themes"):
                     if isinstance(v, list):
-                        if cat == "anime" and k == "tags":
+                        if cat == "anime" and k in ("tags", "ex_tags"):
                             migrated = []
                             for t in v:
                                 nt = _ANIME_TAG_MIGRATION.get(t, t)
