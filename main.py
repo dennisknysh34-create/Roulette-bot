@@ -74,6 +74,7 @@ from steam import (
     fetch_steam_search,
     find_similar_games,
     get_steam_all_tags,
+    get_steam_nsfw_tag_ids,
     hydrate_game,
     steam_tag_name,
 )
@@ -227,7 +228,7 @@ def use_kp_engine(cat, flt):
         return False
     if flt.get("kp_country") != "ru":
         return False
-    if flt.get("themes") or flt.get("kp_sort") == "trend":
+    if flt.get("themes") or flt.get("ex_genres") or flt.get("kp_sort") == "trend":
         return False
     if cat == "series" and flt.get("s_status", "any") != "any":
         return False
@@ -353,7 +354,10 @@ def render_constructor(cat, flt):
 
     if cat == "game":
         sel = flt.get("tags") or []
+        ex_sel = flt.get("ex_tags") or []
         t_lbl = ", ".join(steam_tag_name(t) for t in sel) if sel else "Любые"
+        ex_lbl = ", ".join(steam_tag_name(t) for t in ex_sel) if ex_sel else "Нет"
+        nsfw_val = flt.get("g_nsfw", "safe")
         reg = flt.get("g_region", "ru")
         price_lbl = LABELS["g_price"][flt["g_price"]]
         if reg == "kz" and flt["g_price"] == "u500":
@@ -364,14 +368,20 @@ def render_constructor(cat, flt):
         text = (
             f"🎮 <b>Конструктор: Игры (Steam)</b>\n\n"
             f"• Теги: <b>{esc(t_lbl)}</b>\n"
+            f"• Исключить: <b>{esc(ex_lbl)}</b>\n"
+            f"• Фильтр 18+: <b>{esc(LABELS['g_nsfw'][nsfw_val])}</b>\n"
             f"• Регион: <b>{esc(LABELS['g_region'][reg])}</b>\n"
             f"• Цена: <b>{esc(price_lbl)}</b>\n"
             f"• Режим: <b>{esc(LABELS['g_mode'][flt['g_mode']])}</b>\n"
             f"• Выборка: <b>{esc(LABELS['g_sort'][flt['g_sort']])}</b>\n\n"
-            f"<i>Фильтры сохраняются автоматически. Можно выбрать до 3 тегов:</i>"
+            f"<i>Фильтры сохраняются автоматически. Можно выбрать до 3 тегов и до 5 исключений:</i>"
         )
         kb.row(
             types.InlineKeyboardButton(f"🏷 Теги ({len(sel)}/3)", callback_data="tags:game:top:0"),
+            types.InlineKeyboardButton(f"🚫 Исключить ({len(ex_sel)}/5)", callback_data="extags:game:top:0"),
+        )
+        kb.row(
+            types.InlineKeyboardButton(LABELS["g_nsfw"][nsfw_val], callback_data="cyc:g_nsfw"),
             types.InlineKeyboardButton(LABELS["g_region"][reg], callback_data="cyc:g_region"),
         )
         kb.row(
@@ -382,21 +392,25 @@ def render_constructor(cat, flt):
 
     elif cat == "anime":
         sel = flt.get("tags") or []
+        ex_sel = flt.get("ex_tags") or []
         t_lbl = ", ".join(anime_tag_name(t) for t in sel) if sel else "Любые"
+        ex_lbl = ", ".join(anime_tag_name(t) for t in ex_sel) if ex_sel else "Нет"
         e_lbl = era_label(flt["era"])
         text = (
             f"⛩ <b>Конструктор: Аниме</b>\n\n"
             f"• Жанры/Темы: <b>{esc(t_lbl)}</b>\n"
+            f"• Исключить: <b>{esc(ex_lbl)}</b>\n"
             f"• Формат: <b>{esc(LABELS['a_kind'][flt['a_kind']])}</b>\n"
             f"• Статус: <b>{esc(LABELS['a_status'][flt['a_status']])}</b>\n"
             f"• Годы: <b>{esc(e_lbl)}</b>\n"
             f"• Выборка: <b>{esc(LABELS['a_sort'][flt['a_sort']])}</b>\n\n"
-            f"<i>Можно сочетать жанры и темы (например, Фэнтези + Исэкай):</i>"
+            f"<i>Можно сочетать жанры и темы (например, Фэнтези + Исэкай) и исключать лишнее:</i>"
         )
         kb.row(
             types.InlineKeyboardButton("📚 Жанры", callback_data="tags:anime:genre:0"),
             types.InlineKeyboardButton("🏷 Темы (Исэкай…)", callback_data="tags:anime:theme:0"),
         )
+        kb.row(types.InlineKeyboardButton(f"🚫 Исключить ({len(ex_sel)}/5)", callback_data="extags:anime:theme:0"))
         kb.row(
             types.InlineKeyboardButton(LABELS["a_kind"][flt["a_kind"]], callback_data="cyc:a_kind"),
             types.InlineKeyboardButton(LABELS["a_status"][flt["a_status"]], callback_data="cyc:a_status"),
@@ -421,8 +435,10 @@ def render_constructor(cat, flt):
 
         if has_tmdb:
             sel_g = flt.get("genres") or []
+            ex_g = flt.get("ex_genres") or []
             sel_t = flt.get("themes") or []
             g_lbl = ", ".join(tmdb_genre_name(media, g) for g in sel_g) if sel_g else "Любые"
+            ex_g_lbl = ", ".join(tmdb_genre_name(media, g) for g in ex_g) if ex_g else "Нет"
             t_lbl = ", ".join(tmdb_theme_name(t) for t in sel_t) if sel_t else "Нет"
 
             if cat == "movie":
@@ -443,6 +459,7 @@ def render_constructor(cat, flt):
             text = (
                 f"{head}\n\n"
                 f"• Жанры: <b>{esc(g_lbl)}</b>\n"
+                f"• Исключить жанры: <b>{esc(ex_g_lbl)}</b>\n"
                 f"• Темы: <b>{esc(t_lbl)}</b>\n"
                 f"• Страна: <b>{esc(LABELS['kp_country'][flt['kp_country']])}</b>\n"
                 f"• Годы: <b>{esc(e_lbl)}</b>{extra_lines}\n"
@@ -452,6 +469,7 @@ def render_constructor(cat, flt):
                 types.InlineKeyboardButton(f"📚 Жанры ({len(sel_g)}/2)", callback_data=f"tags:{cat}:genre:0"),
                 types.InlineKeyboardButton(f"🏷 Темы ({len(sel_t)}/2)", callback_data=f"tags:{cat}:theme:0"),
             )
+            kb.row(types.InlineKeyboardButton(f"🚫 Исключить жанры ({len(ex_g)}/3)", callback_data=f"extags:{cat}:genre:0"))
             kb.row(
                 types.InlineKeyboardButton(LABELS["kp_country"][flt["kp_country"]], callback_data="cyc:kp_country"),
                 types.InlineKeyboardButton(f"📅 {e_lbl}", callback_data="cyc:era"),
@@ -523,28 +541,41 @@ def render_constructor(cat, flt):
     return text, kb
 
 
-def render_tag_picker(cat, tab, page, flt):
+def render_tag_picker(cat, tab, page, flt, mode="inc"):
     per_page = 14
     kb = types.InlineKeyboardMarkup(row_width=2)
+    is_exc = mode == "exc"
+    nav_pref = "extags" if is_exc else "tags"
+    item_pref = "etg" if is_exc else "tg"
+    clr_cb = "etg_clr" if is_exc else "tg_clr"
+    mark = "❌ " if is_exc else "✅ "
 
     if cat == "game":
         all_items = CURATED_STEAM_TAGS if tab == "top" else get_steam_all_tags()
-        selected = set(flt.get("tags") or [])
-        title = "⭐ <b>Популярные теги Steam</b>" if tab == "top" else "🌐 <b>Все теги Steam</b>"
+        selected = set(flt.get("ex_tags" if is_exc else "tags") or [])
+        if is_exc:
+            title = "🚫 <b>Исключить теги Steam (Топ)</b>" if tab == "top" else "🚫 <b>Исключить теги Steam (Все)</b>"
+            hint = "Выбери до 5 тегов, которые НЕ показывать, и нажми «Готово»:"
+        else:
+            title = "⭐ <b>Популярные теги Steam</b>" if tab == "top" else "🌐 <b>Все теги Steam</b>"
+            hint = "Выбери до 3 тегов и нажми «Готово»:"
         kb.row(
-            types.InlineKeyboardButton(("• ⭐ Топ •" if tab == "top" else "⭐ Топ"), callback_data="tags:game:top:0"),
-            types.InlineKeyboardButton(("• 🌐 Все 400+ •" if tab == "all" else "🌐 Все 400+"), callback_data="tags:game:all:0"),
+            types.InlineKeyboardButton(("• ⭐ Топ •" if tab == "top" else "⭐ Топ"), callback_data=f"{nav_pref}:game:top:0"),
+            types.InlineKeyboardButton(("• 🌐 Все 400+ •" if tab == "all" else "🌐 Все 400+"), callback_data=f"{nav_pref}:game:all:0"),
         )
-        hint = "Выбери до 3 тегов и нажми «Готово»:"
     elif cat == "anime":
         all_items = ANIME_THEMES if tab == "theme" else ANIME_GENRES
-        selected = set(flt.get("tags") or [])
-        title = "🏷 <b>Темы аниме</b>" if tab == "theme" else "📚 <b>Жанры аниме</b>"
+        selected = set(flt.get("ex_tags" if is_exc else "tags") or [])
+        if is_exc:
+            title = "🚫 <b>Исключить темы аниме</b>" if tab == "theme" else "🚫 <b>Исключить жанры аниме</b>"
+            hint = "Выбери до 5 жанров/тем, которые НЕ показывать, и нажми «Готово»:"
+        else:
+            title = "🏷 <b>Темы аниме</b>" if tab == "theme" else "📚 <b>Жанры аниме</b>"
+            hint = "Выбери до 3 тегов и нажми «Готово»:"
         kb.row(
-            types.InlineKeyboardButton(("• 📚 Жанры •" if tab == "genre" else "📚 Жанры"), callback_data="tags:anime:genre:0"),
-            types.InlineKeyboardButton(("• 🏷 Темы •" if tab == "theme" else "🏷 Темы"), callback_data="tags:anime:theme:0"),
+            types.InlineKeyboardButton(("• 📚 Жанры •" if tab == "genre" else "📚 Жанры"), callback_data=f"{nav_pref}:anime:genre:0"),
+            types.InlineKeyboardButton(("• 🏷 Темы •" if tab == "theme" else "🏷 Темы"), callback_data=f"{nav_pref}:anime:theme:0"),
         )
-        hint = "Выбери до 3 тегов и нажми «Готово»:"
     elif tab == "kp":
         all_items = get_kp_filters()["genres"]
         selected = {str(flt["kp_genre"])} if flt.get("kp_genre") else set()
@@ -552,26 +583,32 @@ def render_tag_picker(cat, tab, page, flt):
         hint = "Выбери жанр:"
     else:
         media = tmdb_media_for(cat, flt)
-        if tab == "theme":
-            all_items = [(code, label) for code, label, _ in TMDB_THEMES]
-            selected = set(flt.get("themes") or [])
-            title = "🏷 <b>Темы (TMDB)</b>"
-        else:
+        if is_exc:
             all_items = get_tmdb_genres(media)
-            selected = set(flt.get("genres") or [])
-            title = "📚 <b>Жанры (TMDB)</b>"
-        kb.row(
-            types.InlineKeyboardButton(("• 📚 Жанры •" if tab == "genre" else "📚 Жанры"), callback_data=f"tags:{cat}:genre:0"),
-            types.InlineKeyboardButton(("• 🏷 Темы •" if tab == "theme" else "🏷 Темы"), callback_data=f"tags:{cat}:theme:0"),
-        )
-        hint = "Выбери до 2 пунктов и нажми «Готово»:"
+            selected = set(flt.get("ex_genres") or [])
+            title = "🚫 <b>Исключить жанры (TMDB)</b>"
+            hint = "Выбери до 3 жанров, которые НЕ показывать, и нажми «Готово»:"
+        else:
+            if tab == "theme":
+                all_items = [(code, label) for code, label, _ in TMDB_THEMES]
+                selected = set(flt.get("themes") or [])
+                title = "🏷 <b>Темы (TMDB)</b>"
+            else:
+                all_items = get_tmdb_genres(media)
+                selected = set(flt.get("genres") or [])
+                title = "📚 <b>Жанры (TMDB)</b>"
+            kb.row(
+                types.InlineKeyboardButton(("• 📚 Жанры •" if tab == "genre" else "📚 Жанры"), callback_data=f"tags:{cat}:genre:0"),
+                types.InlineKeyboardButton(("• 🏷 Темы •" if tab == "theme" else "🏷 Темы"), callback_data=f"tags:{cat}:theme:0"),
+            )
+            hint = "Выбери до 2 пунктов и нажми «Готово»:"
 
     total_pages = max(1, (len(all_items) + per_page - 1) // per_page)
     page = max(0, min(page, total_pages - 1))
     chunk = all_items[page * per_page : (page + 1) * per_page]
 
     btns = [
-        types.InlineKeyboardButton(f"{'✅ ' if str(tid) in selected else ''}{name}", callback_data=f"tg:{tid}")
+        types.InlineKeyboardButton(f"{mark if str(tid) in selected else ''}{name}", callback_data=f"{item_pref}:{tid}")
         for tid, name in chunk
     ]
     kb.add(*btns)
@@ -579,14 +616,14 @@ def render_tag_picker(cat, tab, page, flt):
     if total_pages > 1:
         nav = []
         if page > 0:
-            nav.append(types.InlineKeyboardButton("◀️ Назад", callback_data=f"tags:{cat}:{tab}:{page - 1}"))
+            nav.append(types.InlineKeyboardButton("◀️ Назад", callback_data=f"{nav_pref}:{cat}:{tab}:{page - 1}"))
         nav.append(types.InlineKeyboardButton(f"{page + 1}/{total_pages}", callback_data="noop"))
         if page < total_pages - 1:
-            nav.append(types.InlineKeyboardButton("Вперёд ▶️", callback_data=f"tags:{cat}:{tab}:{page + 1}"))
+            nav.append(types.InlineKeyboardButton("Вперёд ▶️", callback_data=f"{nav_pref}:{cat}:{tab}:{page + 1}"))
         kb.row(*nav)
 
     kb.row(
-        types.InlineKeyboardButton("🗑 Сбросить", callback_data="tg_clr"),
+        types.InlineKeyboardButton("🗑 Сбросить", callback_data=clr_cb),
         types.InlineKeyboardButton("✅ Готово", callback_data=f"cat:{cat}"),
     )
     return f"{title}\n<i>{hint}</i>", kb
@@ -653,9 +690,14 @@ def send_item_card(chat_id, uid, item):
     caption = build_card_caption(item)
     markup = kb_card(item, fav_flag, bool(st.get("batch")), bool(st.get("cat")))
 
-    if item["cat"] == "game" and _send_game_gallery(chat_id, item):
-        bot.send_message(chat_id, caption, reply_markup=markup, disable_web_page_preview=True)
-        return
+    if item["cat"] == "game":
+        hide_nsfw = load_user_filters(uid, "game").get("g_nsfw", "safe") != "all"
+        if hide_nsfw and item.get("is_nsfw"):
+            bot.send_message(chat_id, caption, reply_markup=markup, disable_web_page_preview=True)
+            return
+        if _send_game_gallery(chat_id, item):
+            bot.send_message(chat_id, caption, reply_markup=markup, disable_web_page_preview=True)
+            return
 
     if item.get("image"):
         try:
@@ -715,6 +757,8 @@ def _fetch_pool_for(cat, flt):
                 flt["g_price"],
                 flt["g_mode"],
                 flt["g_sort"],
+                ex_tags=flt.get("ex_tags") or [],
+                hide_nsfw=(flt.get("g_nsfw", "safe") != "all"),
             )
         if cat in ("movie", "series", "cartoon"):
             return fetch_cinema_hybrid(cat, flt)
@@ -725,29 +769,41 @@ def _fetch_pool_for(cat, flt):
 
 
 def build_random_filters(uid, cat):
-    """Собирает случайный срез внутри категории без изменения сохранённых фильтров."""
+    """Собирает случайный срез внутри категории, сохраняя пользовательские исключения и фильтр 18+."""
+    saved = load_user_filters(uid, cat)
     flt = default_filters(cat)
     if cat == "game":
-        saved_reg = load_user_filters(uid, "game").get("g_region", "ru")
-        flt["g_region"] = saved_reg
-        flt["tags"] = [random.choice(CURATED_STEAM_TAGS)[0]]
+        flt["g_region"] = saved.get("g_region", "ru")
+        flt["g_nsfw"] = saved.get("g_nsfw", "safe")
+        flt["ex_tags"] = list(saved.get("ex_tags") or [])
+        blocked = set(flt["ex_tags"])
+        if flt["g_nsfw"] != "all":
+            blocked |= get_steam_nsfw_tag_ids()
+        avail = [t[0] for t in CURATED_STEAM_TAGS if t[0] not in blocked]
+        flt["tags"] = [random.choice(avail)] if avail else []
         flt["g_sort"] = random.choice(["pop", "rev", "new"])
     elif cat == "anime":
-        flt["tags"] = [random.choice(ANIME_GENRES)[0]]
+        flt["ex_tags"] = list(saved.get("ex_tags") or [])
+        blocked = set(flt["ex_tags"])
+        avail = [t[0] for t in ANIME_GENRES if t[0] not in blocked]
+        flt["tags"] = [random.choice(avail)] if avail else []
         flt["era"] = random.choice(["any", "y20s", "y10s", "y00s"])
         flt["a_sort"] = random.choice(["pop", "top"])
     elif cat == "cartoon":
+        flt["ex_genres"] = list(saved.get("ex_genres") or [])
         flt["c_type"] = random.choice(["movie", "tv"])
         flt["era"] = random.choice(["any", "y20s", "y10s", "y00s"])
         flt["kp_sort"] = random.choice(["hits", "top", "gems"])
     else:  # movie / series
+        flt["ex_genres"] = list(saved.get("ex_genres") or [])
         flt["era"] = random.choice(["any", "y20s", "y10s", "y00s"] if cat == "movie" else ["any", "y20s", "y10s"])
         flt["kp_sort"] = random.choice(["hits", "top", "gems"])
         if TMDB_API_KEY:
             media = "movie" if cat == "movie" else "tv"
-            g_list = get_tmdb_genres(media)
+            blocked = set(flt["ex_genres"])
+            g_list = [g[0] for g in get_tmdb_genres(media) if g[0] not in blocked]
             if g_list:
-                flt["genres"] = [random.choice(g_list)[0]]
+                flt["genres"] = [random.choice(g_list)]
         elif KP_API_KEY:
             g_list = get_kp_filters().get("genres") or []
             if g_list:
@@ -772,10 +828,17 @@ def execute_random_pick(chat_id, uid, cat):
     items, _ = pick_unseen(uid, scope_key, pool, 1)
 
     if not items:
+        saved = load_user_filters(uid, cat)
         fb_flt = default_filters(cat)
         if cat == "game":
-            fb_flt["g_region"] = load_user_filters(uid, "game").get("g_region", "ru")
+            fb_flt["g_region"] = saved.get("g_region", "ru")
+            fb_flt["g_nsfw"] = saved.get("g_nsfw", "safe")
+            fb_flt["ex_tags"] = list(saved.get("ex_tags") or [])
             fb_flt["tags"] = []
+        elif cat == "anime":
+            fb_flt["ex_tags"] = list(saved.get("ex_tags") or [])
+        else:
+            fb_flt["ex_genres"] = list(saved.get("ex_genres") or [])
         pool = _fetch_pool_for(cat, fb_flt)
         items, _ = pick_unseen(uid, scope_key, pool, 1)
 
@@ -1133,21 +1196,23 @@ def _handle_cb(call):
         safe_edit(chat_id, call.message, text, kb)
         return
 
-    if data.startswith("tags:"):
-        _, cat, tab, page_s = data.split(":")
+    if data.startswith("tags:") or data.startswith("extags:"):
+        pref, cat, tab, page_s = data.split(":")
+        mode = "exc" if pref == "extags" else "inc"
         page = int(page_s)
         st["rnd_mode"] = False
         if st.get("cat") != cat or not st.get("filters"):
             st["cat"] = cat
             st["filters"] = load_user_filters(uid, cat)
-        st["tag_view"] = (cat, tab, page)
-        text, kb = render_tag_picker(cat, tab, page, st["filters"])
+        st["tag_view"] = (cat, tab, page, mode)
+        text, kb = render_tag_picker(cat, tab, page, st["filters"], mode=mode)
         safe_edit(chat_id, call.message, text, kb)
         return
 
     if data.startswith("tg:"):
         tid = data.split(":", 1)[1]
-        cat, tab, page = st.get("tag_view", (st.get("cat", "game"), "top", 0))
+        tv = st.get("tag_view", (st.get("cat", "game"), "top", 0, "inc"))
+        cat, tab, page = tv[0], tv[1], tv[2]
         if st.get("cat") != cat or not st.get("filters"):
             st["cat"] = cat
             st["filters"] = load_user_filters(uid, cat)
@@ -1155,14 +1220,17 @@ def _handle_cb(call):
 
         if cat in ("game", "anime"):
             tags = flt.setdefault("tags", [])
+            ex_tags = flt.setdefault("ex_tags", [])
             if tid in tags:
                 tags.remove(tid)
             else:
+                if tid in ex_tags:
+                    ex_tags.remove(tid)
                 if len(tags) >= 3:
                     tags.pop(0)
                 tags.append(tid)
             save_user_filters(uid, cat, flt)
-            text, kb = render_tag_picker(cat, tab, page, flt)
+            text, kb = render_tag_picker(cat, tab, page, flt, mode="inc")
             safe_edit(chat_id, call.message, text, kb)
         elif tab == "kp":
             flt["kp_genre"] = None if str(flt.get("kp_genre")) == tid else tid
@@ -1175,30 +1243,78 @@ def _handle_cb(call):
             if tid in arr:
                 arr.remove(tid)
             else:
+                if key == "genres":
+                    ex_g = flt.setdefault("ex_genres", [])
+                    if tid in ex_g:
+                        ex_g.remove(tid)
                 if len(arr) >= 2:
                     arr.pop(0)
                 arr.append(tid)
             save_user_filters(uid, cat, flt)
-            text, kb = render_tag_picker(cat, tab, page, flt)
+            text, kb = render_tag_picker(cat, tab, page, flt, mode="inc")
             safe_edit(chat_id, call.message, text, kb)
         return
 
-    if data == "tg_clr":
-        cat, tab, page = st.get("tag_view", (st.get("cat", "game"), "top", 0))
+    if data.startswith("etg:"):
+        tid = data.split(":", 1)[1]
+        tv = st.get("tag_view", (st.get("cat", "game"), "top", 0, "exc"))
+        cat, tab, page = tv[0], tv[1], tv[2]
         if st.get("cat") != cat or not st.get("filters"):
             st["cat"] = cat
             st["filters"] = load_user_filters(uid, cat)
         flt = st["filters"]
+
         if cat in ("game", "anime"):
-            flt["tags"] = []
-        elif tab == "kp":
-            flt["kp_genre"] = None
-        elif tab == "theme":
-            flt["themes"] = []
+            ex_tags = flt.setdefault("ex_tags", [])
+            tags = flt.setdefault("tags", [])
+            if tid in ex_tags:
+                ex_tags.remove(tid)
+            else:
+                if tid in tags:
+                    tags.remove(tid)
+                if len(ex_tags) >= 5:
+                    ex_tags.pop(0)
+                ex_tags.append(tid)
         else:
-            flt["genres"] = []
+            ex_g = flt.setdefault("ex_genres", [])
+            genres = flt.setdefault("genres", [])
+            if tid in ex_g:
+                ex_g.remove(tid)
+            else:
+                if tid in genres:
+                    genres.remove(tid)
+                if len(ex_g) >= 3:
+                    ex_g.pop(0)
+                ex_g.append(tid)
         save_user_filters(uid, cat, flt)
-        text, kb = render_tag_picker(cat, tab, page, flt)
+        text, kb = render_tag_picker(cat, tab, page, flt, mode="exc")
+        safe_edit(chat_id, call.message, text, kb)
+        return
+
+    if data in ("tg_clr", "etg_clr"):
+        is_exc = data == "etg_clr"
+        tv = st.get("tag_view", (st.get("cat", "game"), "top", 0, "exc" if is_exc else "inc"))
+        cat, tab, page = tv[0], tv[1], tv[2]
+        if st.get("cat") != cat or not st.get("filters"):
+            st["cat"] = cat
+            st["filters"] = load_user_filters(uid, cat)
+        flt = st["filters"]
+        if is_exc:
+            if cat in ("game", "anime"):
+                flt["ex_tags"] = []
+            else:
+                flt["ex_genres"] = []
+        else:
+            if cat in ("game", "anime"):
+                flt["tags"] = []
+            elif tab == "kp":
+                flt["kp_genre"] = None
+            elif tab == "theme":
+                flt["themes"] = []
+            else:
+                flt["genres"] = []
+        save_user_filters(uid, cat, flt)
+        text, kb = render_tag_picker(cat, tab, page, flt, mode=("exc" if is_exc else "inc"))
         safe_edit(chat_id, call.message, text, kb)
         return
 
@@ -1220,9 +1336,12 @@ def _handle_cb(call):
         new_val = opts[(opts.index(cur) + 1) % len(opts)] if cur in opts else opts[0]
         flt[field] = new_val
 
-        if field == "c_type" and TMDB_API_KEY and flt.get("genres"):
+        if field == "c_type" and TMDB_API_KEY:
             valid_ids = {k for k, _ in get_tmdb_genres(new_val)}
-            flt["genres"] = [g for g in flt["genres"] if g in valid_ids]
+            if flt.get("genres"):
+                flt["genres"] = [g for g in flt["genres"] if g in valid_ids]
+            if flt.get("ex_genres"):
+                flt["ex_genres"] = [g for g in flt["ex_genres"] if g in valid_ids]
 
         if field in ("kp_sort", "a_sort") and new_val == "new":
             flt["era"] = "fresh"
@@ -1408,16 +1527,18 @@ def on_cb(call):
         log_error("Callback", f"{call.data} -> {e}")
 
 
-def find_similar_cinema_hybrid(query, cat, banned, limit=5):
+def find_similar_cinema_hybrid(query, cat, banned, limit=5, ex_genres=None):
     if TMDB_API_KEY:
         src, media = search_tmdb_first(query, cat)
         if src and media:
             is_ru = (src.get("original_language") == "ru") or ("RU" in (src.get("origin_country") or []))
-            if is_ru and KP_API_KEY:
+            if is_ru and KP_API_KEY and not ex_genres:
                 kp_name, kp_items = find_similar_kp(query, cat, banned, limit)
                 if kp_items:
                     return kp_name, kp_items
-            t_name, t_items = find_similar_tmdb(query, cat, banned, limit, src=src, media=media)
+            t_name, t_items = find_similar_tmdb(
+                query, cat, banned, limit, src=src, media=media, ex_genres=ex_genres
+            )
             if t_items:
                 return t_name, t_items
     if KP_API_KEY:
@@ -1487,12 +1608,23 @@ def on_text(msg):
 
     src_name, items = None, []
     if sim_cat == "game":
-        g_reg = load_user_filters(uid, "game").get("g_region", "ru")
-        src_name, items = find_similar_games(query, excluded, 5, region=g_reg)
+        g_flt = load_user_filters(uid, "game")
+        src_name, items = find_similar_games(
+            query,
+            excluded,
+            5,
+            region=g_flt.get("g_region", "ru"),
+            ex_tags=g_flt.get("ex_tags") or [],
+            hide_nsfw=(g_flt.get("g_nsfw", "safe") != "all"),
+        )
     elif sim_cat == "anime":
-        src_name, items = find_similar_anime(query, excluded, 5)
+        a_flt = load_user_filters(uid, "anime")
+        src_name, items = find_similar_anime(query, excluded, 5, ex_tags=a_flt.get("ex_tags") or [])
     else:
-        src_name, items = find_similar_cinema_hybrid(query, sim_cat, excluded, 5)
+        c_flt = load_user_filters(uid, sim_cat)
+        src_name, items = find_similar_cinema_hybrid(
+            query, sim_cat, excluded, 5, ex_genres=c_flt.get("ex_genres") or []
+        )
 
     try:
         bot.delete_message(msg.chat.id, wait.message_id)
