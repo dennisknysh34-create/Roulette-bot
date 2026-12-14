@@ -17,7 +17,9 @@ from core import (
 )
 
 _H = "https" + "://"
-TMDB_IMG = f"{_H}image.tmdb.org/t/p/w500"
+_TMDB_IMG_HOST = ".".join(("image", "tmdb", "org"))
+_KP_WEB_HOST = ".".join(("www", "kinopoisk", "ru"))
+TMDB_IMG = f"{_H}{_TMDB_IMG_HOST}/t/p/w500"
 ANIMATION_GENRE_ID = 16
 ANIME_KEYWORD_ID = "210024"
 
@@ -317,7 +319,7 @@ def make_tmdb_item(m, cat, media):
         trailer_q = f"{ru} {year} {'трейлер' if is_m else 'сериал трейлер'} русский".strip()
         item_id = f"{'tm' if is_m else 'ts'}:{mid}"
 
-    kp_search_url = f"{_H}www.kinopoisk.ru/index.php?kp_query={quote_plus(kp_q)}"
+    kp_search_url = f"{_H}{_KP_WEB_HOST}/index.php?kp_query={quote_plus(kp_q)}"
 
     return {
         "id": item_id,
@@ -356,6 +358,7 @@ def _can_use_global_trending(cat, media, flt):
 
 def _fetch_global_trending(cat, media, flt):
     sel_g = {int(g) for g in (flt.get("genres") or []) if str(g).isdigit()}
+    ex_g = {int(g) for g in (flt.get("ex_genres") or []) if str(g).isdigit()}
     ck = f"tmdb_trend_v9:{media}"
     raw_all = CACHE.get(ck)
     if raw_all is None:
@@ -387,7 +390,10 @@ def _fetch_global_trending(cat, media, flt):
         else:
             if anim:
                 continue
-        if sel_g and not (sel_g.issubset(set(m.get("genre_ids") or []))):
+        m_gids = set(m.get("genre_ids") or ())
+        if sel_g and not (sel_g.issubset(m_gids)):
+            continue
+        if ex_g and (ex_g & m_gids):
             continue
         filtered.append(m)
 
@@ -396,7 +402,7 @@ def _fetch_global_trending(cat, media, flt):
     return []
 
 
-def _query_discover(cat, media, params, max_pages=2, exclude_jp=False):
+def _query_discover(cat, media, params, max_pages=2, exclude_jp=False, ex_gids=None):
     today = today_str()
     items = []
     seen = set()
@@ -424,6 +430,8 @@ def _query_discover(cat, media, params, max_pages=2, exclude_jp=False):
             else:
                 if anim:
                     continue
+            if ex_gids and (ex_gids & set(m.get("genre_ids") or ())):
+                continue
 
             seen.add(mid)
             items.append(make_tmdb_item(m, cat, media))
@@ -445,6 +453,7 @@ def fetch_tmdb_pool(cat, flt):
             return global_res
 
     genres = sorted(flt.get("genres") or [])
+    ex_genres = sorted(flt.get("ex_genres") or [])
     themes = sorted(flt.get("themes") or [])
     country_key = flt.get("kp_country", "any")
     era = flt.get("era", "any")
@@ -452,7 +461,7 @@ def fetch_tmdb_pool(cat, flt):
     s_type = flt.get("s_type", "TV_SERIES")
     s_status = flt.get("s_status", "any")
 
-    ck = f"tmdb_v10:{cat}:{media}:{','.join(genres)}:{','.join(themes)}:{country_key}:{era}:{m_rel}:{s_type}:{s_status}:{sort_key}"
+    ck = f"tmdb_v11:{cat}:{media}:{','.join(genres)}:{','.join(ex_genres)}:{','.join(themes)}:{country_key}:{era}:{m_rel}:{s_type}:{s_status}:{sort_key}"
     cached = CACHE.get(ck)
     if cached is not None:
         return cached
@@ -488,16 +497,25 @@ def fetch_tmdb_pool(cat, flt):
         elif s_status == "ongoing":
             params["with_status"] = "0"
 
+    without_g = []
     if cat == "cartoon":
         g_list = [str(ANIMATION_GENRE_ID)] + [g for g in genres if g != str(ANIMATION_GENRE_ID)]
         params["with_genres"] = ",".join(g_list)
         params["without_keywords"] = ANIME_KEYWORD_ID
         if not is_m:
-            params["without_genres"] = "10763,10764,10767"
+            without_g.extend(["10763", "10764", "10767"])
     else:
-        params["without_genres"] = str(ANIMATION_GENRE_ID) if is_m else f"{ANIMATION_GENRE_ID},10763,10764,10767"
+        without_g.append(str(ANIMATION_GENRE_ID))
+        if not is_m:
+            without_g.extend(["10763", "10764", "10767"])
         if genres:
             params["with_genres"] = ",".join(genres)
+
+    for eg in ex_genres:
+        if eg not in without_g:
+            without_g.append(eg)
+    if without_g:
+        params["without_genres"] = ",".join(without_g)
 
     kw_ids = [kid for code in themes for kid in [resolve_keyword_id(code)] if kid]
     if kw_ids:
@@ -532,7 +550,8 @@ def fetch_tmdb_pool(cat, flt):
 
     exclude_jp = cat == "cartoon"
     max_pages = 3 if cat == "cartoon" else 2
-    items = _query_discover(cat, media, params, max_pages=max_pages, exclude_jp=exclude_jp)
+    ex_gids = {int(g) for g in ex_genres if str(g).isdigit()}
+    items = _query_discover(cat, media, params, max_pages=max_pages, exclude_jp=exclude_jp, ex_gids=ex_gids)
 
     if len(items) < 5:
         relaxed = dict(params)
@@ -541,7 +560,7 @@ def fetch_tmdb_pool(cat, flt):
         relaxed.pop("vote_count.lte", None)
         if len(kw_ids) > 1:
             relaxed["with_keywords"] = "|".join(kw_ids)
-        extra = _query_discover(cat, media, relaxed, max_pages=2, exclude_jp=exclude_jp)
+        extra = _query_discover(cat, media, relaxed, max_pages=2, exclude_jp=exclude_jp, ex_gids=ex_gids)
         seen_ids = {x["id"] for x in items}
         for it in extra:
             if it["id"] not in seen_ids:
@@ -730,7 +749,7 @@ def hydrate_tmdb(item):
         "meta": " • ".join(parts),
         "extra": "\n".join(extra_parts),
         "desc": trim(overview or "Описание отсутствует.", 440),
-        "url": f"{_H}www.kinopoisk.ru/index.php?kp_query={quote_plus(kp_q)}",
+        "url": f"{_H}{_KP_WEB_HOST}/index.php?kp_query={quote_plus(kp_q)}",
         "url_label": "🔍 Найти на Кинопоиске",
         "trailer_q": trailer_q,
     }
@@ -771,7 +790,7 @@ def search_tmdb_first(query, cat):
     return (results[0], media) if results else (None, None)
 
 
-def find_similar_tmdb(query, cat, banned, limit=5, src=None, media=None):
+def find_similar_tmdb(query, cat, banned, limit=5, src=None, media=None, ex_genres=None):
     if not TMDB_API_KEY:
         return None, []
     if src is None or media is None:
@@ -783,6 +802,7 @@ def find_similar_tmdb(query, cat, banned, limit=5, src=None, media=None):
     src_name = (src.get("title") if media == "movie" else src.get("name")) or query
     today = today_str()
     exclude_jp = (cat == "cartoon") and (not _is_japanese_anime(src))
+    ex_gids = {int(g) for g in (ex_genres or []) if str(g).isdigit()}
 
     collected = []
     seen_ids = {mid}
@@ -806,6 +826,8 @@ def find_similar_tmdb(query, cat, banned, limit=5, src=None, media=None):
                 prefix = "tm" if media == "movie" else "ts"
 
             if f"{prefix}:{rid}" in banned:
+                continue
+            if ex_gids and (ex_gids & set(m.get("genre_ids") or ())):
                 continue
             date_s = (m.get("release_date") if media == "movie" else m.get("first_air_date")) or ""
             if date_s and date_s > today:
