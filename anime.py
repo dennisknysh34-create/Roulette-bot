@@ -19,6 +19,7 @@ from core import (
 )
 
 _H = "https" + "://"
+_ANILIST_HOST = ".".join(("anilist", "co"))
 
 ANIME_GENRES = [
     ("g:Action", "⚡ Экшен"),
@@ -155,6 +156,8 @@ query (
   $page: Int,
   $genres: [String],
   $tags: [String],
+  $exGenres: [String],
+  $exTags: [String],
   $minScore: Int,
   $formats: [MediaFormat],
   $statuses: [MediaStatus],
@@ -169,6 +172,8 @@ query (
       sort: $sort,
       genre_in: $genres,
       tag_in: $tags,
+      genre_not_in: $exGenres,
+      tag_not_in: $exTags,
       averageScore_greater: $minScore,
       format_in: $formats,
       status_in: $statuses,
@@ -197,7 +202,7 @@ ANILIST_SIMILAR_QUERY = """
 query ($search: String) {
   Media(search: $search, type: ANIME) {
     title { romaji english }
-    recommendations(sort: RATING_DESC, perPage: 15) {
+    recommendations(sort: RATING_DESC, perPage: 20) {
       nodes {
         mediaRecommendation {
           id
@@ -389,7 +394,7 @@ def make_anilist_item(a):
         "tags_en": tags_en,
         "raw_desc": a.get("description") or "",
         "image": (a.get("coverImage") or {}).get("large"),
-        "url": a.get("siteUrl") or f"{_H}anilist.co/anime/{a['id']}",
+        "url": a.get("siteUrl") or f"{_H}{_ANILIST_HOST}/anime/{a['id']}",
         "url_label": "⛩ Открыть на AniList",
         "trailer_q": f"{base} anime trailer",
     }
@@ -457,18 +462,21 @@ def _query_anilist(vars_dict):
 
 def fetch_anime_pool(flt):
     sel = sorted({_LEGACY_ANIME_TAGS.get(t, t) for t in (flt.get("tags") or [])})
+    ex_sel = sorted({_LEGACY_ANIME_TAGS.get(t, t) for t in (flt.get("ex_tags") or [])})
     a_kind = flt.get("a_kind", "any")
     a_status = flt.get("a_status", "any")
     era = flt.get("era", "any")
     a_sort = flt.get("a_sort", "pop")
 
-    ck = f"anilist_v9:{','.join(sel)}:{a_kind}:{a_status}:{era}:{a_sort}"
+    ck = f"anilist_v10:{','.join(sel)}:{','.join(ex_sel)}:{a_kind}:{a_status}:{era}:{a_sort}"
     cached = CACHE.get(ck)
     if cached is not None:
         return cached
 
     genres = [t[2:] for t in sel if t.startswith("g:")]
     tags = [t[2:] for t in sel if t.startswith("t:")]
+    ex_genres = [t[2:] for t in ex_sel if t.startswith("g:")]
+    ex_tags = [t[2:] for t in ex_sel if t.startswith("t:")]
 
     cy = current_year()
     y_from, y_to = era_bounds(era)
@@ -493,6 +501,10 @@ def fetch_anime_pool(flt):
         vars_dict["genres"] = genres
     if tags:
         vars_dict["tags"] = tags
+    if ex_genres:
+        vars_dict["exGenres"] = ex_genres
+    if ex_tags:
+        vars_dict["exTags"] = ex_tags
 
     if a_kind == "tv":
         vars_dict["formats"] = ["TV"]
@@ -605,7 +617,11 @@ def hydrate_anime(item):
     return out
 
 
-def find_similar_anime(query, banned, limit=5):
+def find_similar_anime(query, banned, limit=5, ex_tags=None):
+    ex_norm = {_LEGACY_ANIME_TAGS.get(t, t) for t in (ex_tags or [])}
+    ex_g_set = {t[2:] for t in ex_norm if t.startswith("g:")}
+    ex_t_set = {t[2:] for t in ex_norm if t.startswith("t:")}
+
     search_q = query
     if is_mostly_russian(query):
         resolved = None
@@ -639,8 +655,19 @@ def find_similar_anime(query, banned, limit=5):
         res = []
         for n in nodes:
             rec = n.get("mediaRecommendation")
-            if rec and f"anime:{rec['id']}" not in banned:
-                res.append(make_anilist_item(rec))
+            if not rec or f"anime:{rec['id']}" in banned:
+                continue
+            if ex_g_set and (set(rec.get("genres") or ()) & ex_g_set):
+                continue
+            if ex_t_set:
+                rec_tags = {
+                    (t.get("name") or "").strip()
+                    for t in (rec.get("tags") or ())
+                    if (t.get("rank") or 0) >= 50
+                }
+                if rec_tags & ex_t_set:
+                    continue
+            res.append(make_anilist_item(rec))
             if len(res) >= limit:
                 break
         return src_name, enrich_anime_batch(res)
